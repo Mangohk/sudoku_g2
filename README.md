@@ -1,15 +1,17 @@
 # Sudoku Generator 2
 
-Desktop generator for uniquely solvable 9×9 Sudoku puzzles. This repository is
-phase 1: a Rust engine, exact-cover uniqueness, clue digging, and a SQLite bank
-that keeps one row per puzzle shape.
+Desktop generator for uniquely solvable 9×9 Sudoku puzzles. A Rust engine fills a
+grid, proves uniqueness with dancing links, digs clues, and stores one row per
+puzzle shape in SQLite. A local web page can start and stop that same loop and
+browse the bank.
 
 The generator does not classify puzzles by skill, difficulty, or score. It also
 does not store rotations, reflections, band or stack swaps, or digit relabelings
 as extra puzzles. Those transforms are used only to recognize the same puzzle.
 
-The 32 game skills, the 15 appendix methods, and the local web UI are not in
-this phase. The database already has a place for a full solving trace.
+The 32 game skills and the 15 appendix methods are not implemented. The database
+already has a place for a full solving trace, and the web page will show one
+when it is stored.
 
 ## Build and test
 
@@ -23,8 +25,62 @@ The first run creates `puzzles.sqlite` and stores 3 puzzles. The second run
 generates the same puzzles and skips them because their canonical forms are
 already in the bank.
 
-`cargo test` covers DLX uniqueness, automorphism dedup, and a small
-generate-and-store run.
+`cargo test` covers DLX uniqueness, automorphism dedup, generate-and-store, and
+the local web API.
+
+## Local web UI
+
+```bash
+cargo run -- serve
+```
+
+Then open <http://127.0.0.1:8876>. The process listens on `127.0.0.1` only.
+
+```bash
+cargo run -- serve --port 8876 --database puzzles.sqlite
+cargo run -- serve --clues 36
+cargo run -- serve --minimal
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--port` | Loopback port. Default `8876`. |
+| `--database` / `-d` | SQLite path. Default `puzzles.sqlite`. |
+| `--clues` | Clue target filled into the Start form. Default `36`. |
+| `--minimal` | Fill the Start form with minimal digging. |
+
+Start runs the same generator and intake as the one-shot command. A puzzle is
+stored only when DLX finds one solution, and a canonical duplicate is skipped.
+Stop is noticed between clue removals. The attempt in progress is dropped, so
+the bank never keeps a partial puzzle. Counts on the page are for the current
+run: attempts, stored, and skipped, plus the number of rows in the bank.
+
+The one-shot command is unchanged. `generate` is optional when you pass flags:
+
+```bash
+cargo run -- --count 5 --seed 42
+cargo run -- generate --count 5 --seed 42 --minimal
+```
+
+The puzzle list is newest first. Filter by clue count and creation date
+(dates are inclusive). Skill, solvability, and technique filters read stored
+text. Those values are null today: Unset keeps those rows, and any other text
+matches only rows that already contain it. There is no hardest-technique
+column yet, so choosing a technique matches nothing.
+
+Open a puzzle to see the givens, the stored unique solution, the clue count,
+and the other stored fields. If `steps` has rows, the page replays that trace:
+the board, pattern and placement highlights, candidate notes, and the stored
+reason. If there are no steps, the page says so. It does not solve the puzzle
+to invent a trace.
+
+The page talks to:
+
+- `GET /api/status`
+- `POST /api/generate/start`
+- `POST /api/generate/stop`
+- `GET /api/puzzles`
+- `GET /api/puzzles/:id`
 
 ## Command line
 
@@ -44,7 +100,9 @@ cargo run -- --count 1 --seed 7 --minimal
 A puzzle is stored only when the answer grid is complete and DLX finds that
 answer and no other. `--clues` is a ceiling the digger tries to reach. It will
 not remove a clue that would create a second solution, so a removal order can
-finish a little above the target.
+finish a little above the target. Reaching 36 clues can take a while because
+each removal is its own uniqueness search. The web page stays on "Generating
+an attempt" until that search finishes.
 
 ## What is stored
 
@@ -56,7 +114,8 @@ present and left null until a solver writes them. There is no score column.
 `steps` is ready for the later trace: skill id, template id, facts, pattern
 roles, placements, eliminations, the short and detailed reason, observation,
 deduction, action, and an 81-byte candidate snapshot. A step with an empty
-reason part is rejected.
+reason part is rejected. The web page reads these fields and does not write
+them.
 
 The canonical key is the lexicographically least 81-character image of the
 givens. Empty cells are `.`. The search applies transpose, every
@@ -72,13 +131,16 @@ src/grid.rs           9×9 grid
 src/exact_cover.rs    dancing-links exact cover (uniqueness and completion)
 src/generate.rs       randomized fill and clue digging
 src/symmetry.rs       automorphism group and min-lex key
-src/bank.rs           SQLite schema and intake
+src/bank.rs           SQLite schema, intake, and puzzle list
 src/trace.rs          step, reason, highlight, and snapshot types
 src/catalog.rs        32 game skill ids and 15 appendix ids
 src/solver.rs         SolveWithTrace, the trait the skill solver will implement
-src/main.rs           command-line generate-and-store
+src/web.rs            loopback API and generate start/stop
+src/main.rs           one-shot generate and the serve command
+web/                  static page served by the same process
 ```
 
-Phase 2 can implement `SolveWithTrace` against `catalog` and write `trace::Step`
-values through `Bank::insert_step` without moving the grid, DLX, or intake
-types. Uniqueness stays in `exact_cover`.
+A later phase can implement `SolveWithTrace` against `catalog` and write
+`trace::Step` values through `Bank::insert_step` without moving the grid, DLX,
+or intake types. Uniqueness stays in `exact_cover`. The web page already
+replays steps that `insert_step` stored.

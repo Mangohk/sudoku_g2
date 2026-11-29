@@ -4,6 +4,9 @@
 //! It does not aim at a skill, a band, or a score, and it does not emit
 //! rotated or relabeled copies. Those transforms are intake's job to reject.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use rand::seq::SliceRandom;
 use rand::Rng;
 
@@ -19,6 +22,17 @@ pub struct Puzzle {
     pub solution: Grid,
 }
 
+/// Clue target used by the CLI and the local web UI when none is given.
+pub const DEFAULT_CLUES: u8 = 36;
+
+/// Time-based seed for a generate run that was not given one.
+pub fn random_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x5eed)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GenerateOptions {
     /// Dig until at most this many clues remain.
@@ -32,7 +46,7 @@ pub struct GenerateOptions {
 impl Default for GenerateOptions {
     fn default() -> Self {
         Self {
-            target_clues: Some(36),
+            target_clues: Some(DEFAULT_CLUES),
         }
     }
 }
@@ -77,8 +91,32 @@ pub fn generate_into(
 }
 
 pub fn generate_one(rng: &mut impl Rng, options: &GenerateOptions) -> Result<Puzzle, Error> {
+    let cancel = AtomicBool::new(false);
+    generate_one_cancellable(rng, options, &cancel)?.ok_or(Error::NoSolution)
+}
+
+/// Generate one puzzle, or `Ok(None)` when `cancel` is set.
+///
+/// The flag is read before the fill and between clue removals. A cancelled
+/// call drops the grid it was building and does not return a partial puzzle.
+pub(crate) fn generate_one_cancellable(
+    rng: &mut impl Rng,
+    options: &GenerateOptions,
+    cancel: &AtomicBool,
+) -> Result<Option<Puzzle>, Error> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let solution = fill_grid(rng)?;
-    let givens = dig(&solution, rng, options.target_clues);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Some(givens) = dig(&solution, rng, options.target_clues, cancel) else {
+        return Ok(None);
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let solved = solve(&givens, 2);
     if solved.found != 1 {
         return Err(Error::NotUnique {
@@ -88,7 +126,7 @@ pub fn generate_one(rng: &mut impl Rng, options: &GenerateOptions) -> Result<Puz
     if solved.grids[0] != solution {
         return Err(Error::SolutionMismatch);
     }
-    Ok(Puzzle { givens, solution })
+    Ok(Some(Puzzle { givens, solution }))
 }
 
 pub(crate) fn fill_grid(rng: &mut impl Rng) -> Result<Grid, Error> {
@@ -99,28 +137,42 @@ pub(crate) fn fill_grid(rng: &mut impl Rng) -> Result<Grid, Error> {
         .ok_or(Error::NoSolution)
 }
 
-fn dig(solution: &Grid, rng: &mut impl Rng, target: Option<u8>) -> Grid {
+fn dig(
+    solution: &Grid,
+    rng: &mut impl Rng,
+    target: Option<u8>,
+    cancel: &AtomicBool,
+) -> Option<Grid> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let Some(target) = target else {
-        return dig_once(solution, rng, 0);
+        return dig_once(solution, rng, 0, cancel);
     };
-    let mut best = dig_once(solution, rng, target);
+    let mut best = dig_once(solution, rng, target, cancel)?;
     for _ in 0..3 {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if best.clue_count() <= target {
             break;
         }
-        let next = dig_once(solution, rng, target);
+        let next = dig_once(solution, rng, target, cancel)?;
         if next.clue_count() < best.clue_count() {
             best = next;
         }
     }
-    best
+    Some(best)
 }
 
-fn dig_once(solution: &Grid, rng: &mut impl Rng, target: u8) -> Grid {
+fn dig_once(solution: &Grid, rng: &mut impl Rng, target: u8, cancel: &AtomicBool) -> Option<Grid> {
     let mut puzzle = *solution;
     let mut order: Vec<usize> = (0..81).collect();
     order.shuffle(rng);
     for cell in order {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if puzzle.clue_count() <= target {
             break;
         }
@@ -133,11 +185,13 @@ fn dig_once(solution: &Grid, rng: &mut impl Rng, target: u8) -> Grid {
             puzzle.set_index(cell, saved);
         }
     }
-    puzzle
+    Some(puzzle)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
@@ -174,6 +228,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(repeat, puzzle);
+    }
+
+    #[test]
+    fn cancellable_generate_matches_a_full_grid_and_aborts_when_asked() {
+        let options = GenerateOptions {
+            target_clues: Some(81),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut rng = StdRng::seed_from_u64(11);
+        let puzzle = generate_one_cancellable(&mut rng, &options, &cancel)
+            .unwrap()
+            .unwrap();
+        let mut again = StdRng::seed_from_u64(11);
+        assert_eq!(generate_one(&mut again, &options).unwrap(), puzzle);
+
+        cancel.store(true, Ordering::Relaxed);
+        let mut stopped = StdRng::seed_from_u64(11);
+        assert!(generate_one_cancellable(&mut stopped, &options, &cancel)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

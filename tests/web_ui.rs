@@ -1,0 +1,573 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use rusqlite::params;
+use serde_json::{json, Value};
+use sudoku_generator::web::{ServeDefaults, Server};
+use sudoku_generator::{
+    generate_one, Bank, GenerateOptions, InsertResult, PatternCell, Placement, Puzzle, Reason, Step,
+};
+use tower::ServiceExt;
+
+fn temp_db(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "sudoku-web-{name}-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+fn cleanup(path: &Path) {
+    let text = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(format!("{text}-wal"));
+    let _ = std::fs::remove_file(format!("{text}-shm"));
+}
+
+fn server(path: &Path) -> Server {
+    Server::new(
+        path,
+        ServeDefaults {
+            clues: 36,
+            minimal: false,
+        },
+    )
+    .unwrap()
+}
+
+async fn call_text(
+    server: &Server,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.unwrap_or("").to_string()))
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn call_json(
+    server: &Server,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (StatusCode, Value) {
+    let (status, text) = call_text(server, method, uri, body).await;
+    let json = if text.trim_start().starts_with('{') || text.trim_start().starts_with('[') {
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    } else {
+        Value::String(text)
+    };
+    (status, json)
+}
+
+fn stored_id(result: InsertResult) -> String {
+    match result {
+        InsertResult::Stored { puzzle_id, .. } => puzzle_id,
+        InsertResult::Duplicate { puzzle_id, .. } => panic!("duplicate {puzzle_id}"),
+    }
+}
+
+fn sample_step() -> Step {
+    let mut candidates = vec![0u8; 81];
+    candidates[0] = 1 << 4;
+    Step {
+        index: 0,
+        skill_id: "naked_single".into(),
+        template_id: "naked_single.standard".into(),
+        facts: json!({"cell": "R1C1", "digit": 5}),
+        pattern: vec![PatternCell {
+            r: 0,
+            c: 0,
+            role: "placement".into(),
+            notes: vec![5],
+        }],
+        placements: vec![Placement { r: 0, c: 0, d: 5 }],
+        eliminations: vec![Placement { r: 0, c: 1, d: 5 }],
+        reason: Reason {
+            short: "R1C1 can only be 5.".into(),
+            detailed: "Every other digit is already used in the row, column, or box.".into(),
+            observation: "R1C1 has only 5 left in its notes.".into(),
+            deduction: "A cell with one candidate must be that digit.".into(),
+            action: "Place 5 in R1C1.".into(),
+        },
+        candidates_after: candidates,
+    }
+}
+
+#[tokio::test]
+async fn list_filters_and_detail_show_stored_steps_only() {
+    let path = temp_db("list");
+    let mut bank = Bank::open(&path).unwrap();
+    let mut older_rng = StdRng::seed_from_u64(1);
+    let older_puzzle = generate_one(
+        &mut older_rng,
+        &GenerateOptions {
+            target_clues: Some(81),
+        },
+    )
+    .unwrap();
+    let older = stored_id(bank.insert_puzzle(&older_puzzle).unwrap());
+
+    let mut newer_rng = StdRng::seed_from_u64(2);
+    let newer_full = generate_one(
+        &mut newer_rng,
+        &GenerateOptions {
+            target_clues: Some(81),
+        },
+    )
+    .unwrap();
+    let mut givens = newer_full.givens;
+    givens.clear_index(0);
+    let newer_puzzle = Puzzle {
+        givens,
+        solution: newer_full.solution,
+    };
+    let newer = stored_id(bank.insert_puzzle(&newer_puzzle).unwrap());
+    bank.insert_step(&newer, &sample_step()).unwrap();
+    drop(bank);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE puzzles SET created_at = '2020-01-01T00:00:00Z' WHERE puzzle_id = ?1",
+        params![&older],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE puzzles SET created_at = '2024-06-01T00:00:00Z', skills_used = ?1, solvability = 'game' WHERE puzzle_id = ?2",
+        params![r#"["naked_single","hidden_single"]"#, &newer],
+    )
+    .unwrap();
+    drop(conn);
+
+    let server = server(&path);
+    let (status, page) = call_json(&server, "GET", "/api/puzzles", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["puzzles"][0]["puzzle_id"], newer);
+    assert_eq!(page["puzzles"][1]["puzzle_id"], older);
+    assert!(page["puzzles"][0]["hardest_technique"].is_null());
+    assert_eq!(page["puzzles"][0]["step_count"], 1);
+    assert_eq!(page["puzzles"][1]["step_count"], 0);
+
+    let (status, only_full) = call_json(&server, "GET", "/api/puzzles?clue_min=81", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(only_full["total"], 1);
+    assert_eq!(only_full["puzzles"][0]["puzzle_id"], older);
+
+    let (status, only_sparse) = call_json(&server, "GET", "/api/puzzles?clue_max=80", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(only_sparse["puzzles"][0]["puzzle_id"], newer);
+    assert!(only_sparse["puzzles"][0]["givens"]
+        .as_str()
+        .unwrap()
+        .contains('.'));
+
+    let (status, recent) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_after=2023-01-01",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recent["total"], 1);
+    assert_eq!(recent["puzzles"][0]["puzzle_id"], newer);
+
+    let (status, early) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_before=2021-01-01",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(early["total"], 1);
+    assert_eq!(early["puzzles"][0]["puzzle_id"], older);
+
+    let (status, unset_skills) =
+        call_json(&server, "GET", "/api/puzzles?skills_used=unset", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unset_skills["puzzles"][0]["puzzle_id"], older);
+
+    let (status, skill) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?skills_used=hidden_single",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(skill["total"], 1);
+    assert_eq!(skill["puzzles"][0]["puzzle_id"], newer);
+
+    let (status, game) = call_json(&server, "GET", "/api/puzzles?solvability=game", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(game["total"], 1);
+    let (status, unset_solv) =
+        call_json(&server, "GET", "/api/puzzles?solvability=unset", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unset_solv["puzzles"][0]["puzzle_id"], older);
+
+    let (status, bad_solv) = call_json(&server, "GET", "/api/puzzles?solvability=nope", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad_solv["error"].as_str().unwrap().contains("solvability"));
+
+    let (status, any_technique) =
+        call_json(&server, "GET", "/api/puzzles?hardest_technique=unset", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(any_technique["total"], 2);
+    let (status, one_technique) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?hardest_technique=naked_single",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one_technique["total"], 0);
+
+    let (status, _backwards) =
+        call_json(&server, "GET", "/api/puzzles?clue_min=50&clue_max=40", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, wide) = call_json(&server, "GET", "/api/puzzles?limit=500", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(wide["limit"], 100);
+
+    let (status, empty_detail) =
+        call_json(&server, "GET", &format!("/api/puzzles/{older}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty_detail["givens"], older_puzzle.givens.to_line());
+    assert_eq!(empty_detail["solution"], older_puzzle.solution.to_line());
+    assert_eq!(empty_detail["clue_count"], 81);
+    assert!(empty_detail["solution"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .all(|ch| ch != '.'));
+    assert!(empty_detail["skills_used"].is_null());
+    assert!(empty_detail["solvability"].is_null());
+    assert!(empty_detail["hardest_technique"].is_null());
+    assert_eq!(empty_detail["steps"], json!([]));
+
+    let (status, traced) = call_json(&server, "GET", &format!("/api/puzzles/{newer}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(traced["givens"], newer_puzzle.givens.to_line());
+    assert_eq!(traced["solution"], newer_puzzle.solution.to_line());
+    assert_eq!(traced["steps"][0]["skill_id"], "naked_single");
+    assert_eq!(traced["steps"][0]["reason"]["short"], "R1C1 can only be 5.");
+    assert_eq!(
+        traced["steps"][0]["reason"]["observation"],
+        "R1C1 has only 5 left in its notes."
+    );
+    assert_eq!(traced["steps"][0]["reason"]["action"], "Place 5 in R1C1.");
+    assert_eq!(traced["steps"][0]["pattern"][0]["role"], "placement");
+    assert_eq!(traced["steps"][0]["placements"][0]["d"], 5);
+    assert_eq!(traced["steps"][0]["eliminations"][0]["c"], 1);
+    assert_eq!(
+        traced["steps"][0]["candidates_after"]
+            .as_array()
+            .unwrap()
+            .len(),
+        81
+    );
+
+    let upper = newer.to_ascii_uppercase();
+    let (status, _) = call_json(&server, "GET", &format!("/api/puzzles/{upper}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, missing) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"], "puzzle not found");
+
+    drop(server);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn start_and_stop_use_intake_and_then_halt() {
+    let path = temp_db("run");
+    let mut seeded = StdRng::seed_from_u64(99);
+    let first = generate_one(
+        &mut seeded,
+        &GenerateOptions {
+            target_clues: Some(81),
+        },
+    )
+    .unwrap();
+    let mut bank = Bank::open(&path).unwrap();
+    let original = stored_id(bank.insert_puzzle(&first).unwrap());
+    drop(bank);
+
+    let server = server(&path);
+    let (status, running) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"clues":81,"minimal":false,"seed":99}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["seed"], "99");
+    assert_eq!(running["clues"], 81);
+    assert_eq!(running["minimal"], false);
+
+    let (status, again) = call_json(&server, "POST", "/api/generate/start", Some("{}")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(again["error"], "generation is already running");
+
+    let (status, bad) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"clues":99}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad["error"].as_str().unwrap().contains("clues"));
+
+    let seen = wait_for(&server, |status| {
+        status["skipped"].as_u64().unwrap_or(0) >= 1
+    })
+    .await;
+    assert!(seen["attempts"].as_u64().unwrap() >= 1);
+
+    let (status, stopping) = call_json(&server, "POST", "/api/generate/stop", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stopping["state"] == "stopping" || stopping["state"] == "stopped");
+
+    let stopped = wait_for(&server, |status| status["state"] == "stopped").await;
+    assert_eq!(stopped["errors"], 0);
+    let attempts = stopped["attempts"].as_u64().unwrap();
+    let stored = stopped["stored"].as_u64().unwrap();
+    let skipped = stopped["skipped"].as_u64().unwrap();
+    assert_eq!(attempts, stored + skipped);
+    assert!(skipped >= 1);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (_, later) = call_json(&server, "GET", "/api/status", None).await;
+    assert_eq!(later["state"], "stopped");
+    assert_eq!(later["attempts"], attempts);
+    assert_eq!(later["stored"], stored);
+    assert_eq!(later["bank_count"], stored + 1);
+
+    let (status, page) = call_json(&server, "GET", "/api/puzzles?limit=100", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["total"], stored + 1);
+    let (status, detail) =
+        call_json(&server, "GET", &format!("/api/puzzles/{original}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["solution"].as_str().unwrap().len(), 81);
+    assert!(!detail["solution"].as_str().unwrap().contains('.'));
+    assert_eq!(detail["steps"], json!([]));
+
+    let (status, restarted) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"clues":81,"seed":"7"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restarted["state"], "running");
+    assert_eq!(restarted["seed"], "7");
+    let _ = call_json(&server, "POST", "/api/generate/stop", None).await;
+    wait_for(&server, |status| status["state"] == "stopped").await;
+
+    let (status, shell) = call_text(&server, "GET", "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(shell.contains("id=\"start\""));
+    assert!(shell.contains("id=\"stop\""));
+    assert!(shell.contains("id=\"puzzle-list\""));
+    assert!(shell.contains("id=\"detail\""));
+    let (status, script) = call_text(&server, "GET", "/app.js", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(script.contains("No solving steps are stored for this puzzle."));
+    assert!(script.contains("Stored solution"));
+    assert!(script.contains("/api/generate/start"));
+    assert!(script.contains("/api/generate/stop"));
+    assert!(script.contains("/api/puzzles"));
+
+    drop(server);
+    cleanup(&path);
+}
+
+async fn wait_for(server: &Server, mut pred: impl FnMut(&Value) -> bool) -> Value {
+    let started = Instant::now();
+    loop {
+        let (status, body) = call_json(server, "GET", "/api/status", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if pred(&body) {
+            return body;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            panic!("timed out waiting for status: {body}");
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[test]
+fn cli_help_legacy_generate_and_serve_bind_loopback() {
+    let bin = env!("CARGO_BIN_EXE_sudoku-generator");
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("serve"), "{help_text}");
+    assert!(help_text.contains("generate"), "{help_text}");
+
+    let serve_help = Command::new(bin)
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert!(serve_help.status.success());
+    let serve_text = String::from_utf8(serve_help.stdout).unwrap();
+    assert!(serve_text.contains("8876"), "{serve_text}");
+    assert!(
+        serve_text.contains("127.0.0.1") || serve_text.contains("puzzles.sqlite"),
+        "{serve_text}"
+    );
+
+    let path = temp_db("cli");
+    let generated = Command::new(bin)
+        .args([
+            "--count",
+            "1",
+            "--seed",
+            "11",
+            "--clues",
+            "81",
+            "--database",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let stdout = String::from_utf8(generated.stdout).unwrap();
+    assert!(stdout.contains("stored"), "{stdout}");
+    assert!(stdout.contains("done:"), "{stdout}");
+
+    let mut child = Command::new(bin)
+        .args(["serve", "--port", "0", "--database", path.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap_or_default()).is_err() {
+                break;
+            }
+        }
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut text);
+        text
+    });
+    let mut guard = KillChild(child);
+    let host = wait_for_url(&rx, &mut guard.0, &stderr_thread);
+    assert!(host.starts_with("127.0.0.1:"), "{host}");
+    let status = http_get(&host, "/api/status");
+    assert!(status.contains("200"), "{status}");
+    assert!(status.contains("\"state\":\"stopped\""), "{status}");
+    let page = http_get(&host, "/");
+    assert!(page.contains("id=\"start\""), "{page}");
+    assert!(page.contains("id=\"puzzle-list\""), "{page}");
+    drop(guard);
+    cleanup(&path);
+}
+
+fn wait_for_url(
+    rx: &mpsc::Receiver<String>,
+    child: &mut Child,
+    stderr_thread: &thread::JoinHandle<String>,
+) -> String {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(url) = line.strip_prefix("open http://") {
+                    return url.trim().to_string();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let stderr = if stderr_thread.is_finished() {
+        "stderr thread finished".to_string()
+    } else {
+        "server exited before printing a URL".to_string()
+    };
+    panic!("server did not print its URL ({stderr})");
+}
+
+fn http_get(host: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(host).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    body
+}
+
+struct KillChild(Child);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
