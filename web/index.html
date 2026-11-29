@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,7 +16,8 @@
       <p class="lede">Generate unique puzzles into the local bank, then open a puzzle to see its grid, stored solution, and any saved steps.</p>
     </div>
   </header>
-  <main class="wrap">
+  <main class="wrap workspace">
+    <div class="stack" id="tools">
     <section id="control" class="card-block">
       <div class="control-head">
         <h2>Generator</h2>
@@ -33,7 +34,10 @@
           Minimal
         </label>
         <label for="seed">Seed
-          <input id="seed" type="text" inputmode="numeric" autocomplete="off" placeholder="random">
+          <input id="seed" type="text" inputmode="numeric" autocomplete="off" placeholder="random" title="Leave blank for a random seed. The same seed repeats the same puzzles.">
+        </label>
+        <label for="run-limit">This run
+          <input id="run-limit" type="number" min="1" max="1000" value="10" title="How many puzzles to attempt before this run stops. Stop still ends it sooner.">
         </label>
         <button type="button" id="start" class="primary">Start</button>
         <button type="button" id="stop" class="danger" disabled>Stop</button>
@@ -44,13 +48,14 @@
         <div><dt>Skipped</dt><dd id="stat-skipped">0</dd></div>
         <div><dt>In bank</dt><dd id="stat-bank">0</dd></div>
       </dl>
+      <p class="fine">Stops after this many attempts. Stop can end the run sooner.</p>
       <p id="run-seed" class="fine"></p>
       <p id="database" class="fine"></p>
       <p id="last-error" class="error" hidden></p>
       <p id="notice" role="status"></p>
     </section>
 
-    <section class="card-block" aria-labelledby="filter-heading">
+    <section id="filters-section" class="card-block" aria-labelledby="filter-heading">
       <h2 id="filter-heading">Filters</h2>
       <form id="filters">
         <label for="clue-min">Clues from
@@ -60,39 +65,39 @@
           <input id="clue-max" type="number" min="0" max="81" value="81">
         </label>
         <label for="created-after">Created after
-          <input id="created-after" type="date">
+          <input id="created-after" type="text" inputmode="numeric" placeholder="YYYY-MM-DD" maxlength="10" autocomplete="off" lang="en-GB" title="Hong Kong calendar day, inclusive">
         </label>
         <label for="created-before">Created before
-          <input id="created-before" type="date">
+          <input id="created-before" type="text" inputmode="numeric" placeholder="YYYY-MM-DD" maxlength="10" autocomplete="off" lang="en-GB" title="Hong Kong calendar day, inclusive">
         </label>
         <label for="skills-mode">Skills
-          <select id="skills-mode">
+          <select id="skills-mode" title="A solving skill saved on the puzzle, such as a naked single">
             <option value="any">Any</option>
-            <option value="unset">Unset</option>
-            <option value="contains">Contains</option>
+            <option value="unset">Not stored</option>
+            <option value="contains">Name contains</option>
           </select>
         </label>
-        <label for="skills-value">Skill text
-          <input id="skills-value" type="text" placeholder="skill id" disabled>
+        <label for="skills-value">Skill name
+          <input id="skills-value" type="text" placeholder="naked single" disabled>
         </label>
-        <label for="solvability">Solvability
-          <select id="solvability">
+        <label for="solvability">How it can be solved
+          <select id="solvability" title="Saved only after a human-style solve. Not a difficulty score.">
             <option value="any">Any</option>
-            <option value="unset">Unset</option>
-            <option value="game">game</option>
-            <option value="appendix">appendix</option>
-            <option value="engine_only">engine_only</option>
+            <option value="unset">Not stored</option>
+            <option value="game">Usual game skills</option>
+            <option value="appendix">Needs an extra method</option>
+            <option value="engine_only">Computer solver only</option>
           </select>
         </label>
         <label for="technique-mode">Hardest technique
-          <select id="technique-mode">
+          <select id="technique-mode" title="Not saved on any puzzle yet">
             <option value="any">Any</option>
-            <option value="unset">Unset</option>
-            <option value="contains">Contains</option>
+            <option value="unset">Not stored</option>
+            <option value="contains">Name contains</option>
           </select>
         </label>
-        <label for="technique-value">Technique text
-          <input id="technique-value" type="text" placeholder="technique id" disabled>
+        <label for="technique-value">Technique name
+          <input id="technique-value" type="text" placeholder="naked single" disabled>
         </label>
         <div class="filter-actions">
           <button type="submit" class="primary">Apply filters</button>
@@ -100,27 +105,32 @@
           <button type="button" id="refresh">Refresh</button>
         </div>
       </form>
-      <p id="filter-hint" class="hint">Dates are inclusive. Skill, solvability, and technique filters read stored text. Those fields are empty today: choose Unset to keep those puzzles, or enter text to match only rows that already have it.</p>
+      <p id="filter-hint" class="hint">Dates are inclusive Hong Kong days, written YYYY-MM-DD. Skills and how a puzzle can be solved match notes that have been saved; choose Not stored for puzzles without that note. Hardest technique is not saved on any puzzle yet, so naming one matches nothing.</p>
     </section>
 
-    <div id="browser">
       <section id="list-pane" class="card-block" aria-labelledby="list-heading">
         <div class="pane-head">
           <h2 id="list-heading">Puzzles</h2>
           <p id="list-meta">Newest first</p>
         </div>
+        <form id="open-form" class="open-id">
+          <label for="open-id">Open by id
+            <input id="open-id" type="text" placeholder="short or full id" autocomplete="off" spellcheck="false">
+          </label>
+          <button type="submit">Open</button>
+        </form>
         <div id="puzzle-list"></div>
         <div id="pager" class="pager"></div>
       </section>
-      <section id="detail" class="card-block" aria-labelledby="detail-heading">
+    </div>
+    <section id="detail" class="card-block" aria-labelledby="detail-heading">
         <div class="pane-head">
           <h2 id="detail-heading">Puzzle</h2>
           <button type="button" id="back" hidden>Back to list</button>
         </div>
         <p id="detail-placeholder">Select a puzzle to see its givens, stored solution, and any solving steps.</p>
         <div id="detail-body" hidden></div>
-      </section>
-    </div>
+    </section>
   </main>
   <script src="/app.js"></script>
   <noscript>This page needs JavaScript to talk to the local API.</noscript>

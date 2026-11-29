@@ -304,7 +304,10 @@ async fn list_filters_and_detail_show_stored_steps_only() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(missing["error"], "puzzle not found");
+    assert!(missing["error"]
+        .as_str()
+        .unwrap()
+        .contains("No puzzle has id"));
 
     drop(server);
     cleanup(&path);
@@ -330,7 +333,7 @@ async fn start_and_stop_use_intake_and_then_halt() {
         &server,
         "POST",
         "/api/generate/start",
-        Some(r#"{"clues":81,"minimal":false,"seed":99}"#),
+        Some(r#"{"clues":81,"minimal":false,"seed":99,"limit":1000}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -391,7 +394,7 @@ async fn start_and_stop_use_intake_and_then_halt() {
         &server,
         "POST",
         "/api/generate/start",
-        Some(r#"{"clues":81,"seed":"7"}"#),
+        Some(r#"{"clues":81,"seed":"7","limit":1000}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -413,6 +416,172 @@ async fn start_and_stop_use_intake_and_then_halt() {
     assert!(script.contains("/api/generate/start"));
     assert!(script.contains("/api/generate/stop"));
     assert!(script.contains("/api/puzzles"));
+
+    drop(server);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn start_stops_after_the_run_limit() {
+    let path = temp_db("cap");
+    let server = server(&path);
+    let (status, running) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"clues":81,"limit":2,"seed":5}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["run_limit"], 2);
+
+    let stopped = wait_for(&server, |status| status["state"] == "stopped").await;
+    assert_eq!(stopped["stopped_by"], "limit");
+    assert_eq!(stopped["attempts"], 2);
+    assert_eq!(stopped["errors"], 0);
+    assert_eq!(
+        stopped["attempts"],
+        stopped["stored"].as_u64().unwrap() + stopped["skipped"].as_u64().unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (_, later) = call_json(&server, "GET", "/api/status", None).await;
+    assert_eq!(later["state"], "stopped");
+    assert_eq!(later["attempts"], 2);
+    assert_eq!(later["bank_count"], later["stored"]);
+
+    let (status, missing_limit) =
+        call_json(&server, "POST", "/api/generate/start", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing_limit["run_limit"], 10);
+    let _ = call_json(&server, "POST", "/api/generate/stop", None).await;
+    wait_for(&server, |status| status["state"] == "stopped").await;
+
+    let (status, zero) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"limit":0}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(zero["error"].as_str().unwrap().contains("limit"));
+
+    drop(server);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn hong_kong_dates_and_short_ids() {
+    let path = temp_db("hk");
+    let mut rng = StdRng::seed_from_u64(21);
+    let puzzle = generate_one(
+        &mut rng,
+        &GenerateOptions {
+            target_clues: Some(81),
+        },
+    )
+    .unwrap();
+    let mut bank = Bank::open(&path).unwrap();
+    let original = stored_id(bank.insert_puzzle(&puzzle).unwrap());
+    drop(bank);
+    let evening = "2026-11-29T16:36:45Z";
+    let first = format!("{:0<64}", "abc123");
+    let second = format!("{:0<64}", "abc124");
+    assert_eq!(first.len(), 64);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE puzzles SET puzzle_id = ?1, created_at = ?2 WHERE puzzle_id = ?3",
+        params![first, evening, original],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO puzzles (
+            puzzle_id, givens, solution, canonical_key, clue_count, created_at,
+            trace_catalog_rev, skills_used, solvability
+         )
+         SELECT ?1, givens, solution, ?2, clue_count, created_at, NULL, NULL, NULL
+         FROM puzzles WHERE puzzle_id = ?3",
+        params![second, format!("key-{second}"), first],
+    )
+    .unwrap();
+    drop(conn);
+
+    let server = server(&path);
+    let (status, on_the_day) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_after=2026-11-30",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{on_the_day}");
+    assert_eq!(on_the_day["total"], 2);
+
+    let (status, same_day) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_after=2026-11-30&created_before=2026-11-30",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same_day["total"], 2);
+
+    let (status, next_day) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_after=2026-12-01",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next_day["total"], 0);
+
+    let (status, day_before) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?created_before=2026-11-29",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(day_before["total"], 0);
+
+    let (status, one) = call_json(&server, "GET", "/api/puzzles/abc123", None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["puzzle_id"], first);
+    assert_eq!(one["solution"].as_str().unwrap().len(), 81);
+
+    let (status, many) = call_json(&server, "GET", "/api/puzzles/abc12", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{many}");
+    assert!(many["error"]
+        .as_str()
+        .unwrap()
+        .contains("Enter more of the id"));
+    assert_eq!(many["matches"].as_array().unwrap().len(), 2);
+
+    let (status, none) = call_json(&server, "GET", "/api/puzzles/deadbeef", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(none["error"]
+        .as_str()
+        .unwrap()
+        .contains("No puzzle starts with"));
+
+    let (status, bad) = call_json(&server, "GET", "/api/puzzles/nope", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bad["error"].as_str().unwrap().contains("not a puzzle id"));
+
+    let (status, technique) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?hardest_technique=naked_single",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(technique["total"], 0);
+    assert_eq!(technique["technique_unavailable"], true);
 
     drop(server);
     cleanup(&path);

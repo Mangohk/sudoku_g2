@@ -18,8 +18,8 @@ mod trace;
 pub mod web;
 
 pub use bank::{
-    Bank, FieldFilter, InsertResult, PuzzlePage, PuzzleQuery, PuzzleRecord, PuzzleSummary,
-    DEFAULT_DATABASE,
+    Bank, FieldFilter, IdHit, IdLookup, InsertResult, PuzzlePage, PuzzleQuery, PuzzleRecord,
+    PuzzleSummary, DEFAULT_DATABASE,
 };
 pub use catalog::{Technique, TechniqueFamily, APPENDIX, GAME};
 pub use exact_cover::{solve, SolveResult};

@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{named_params, params, Connection};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::exact_cover::solve;
@@ -105,6 +106,22 @@ pub struct PuzzlePage {
     pub total: i64,
     pub limit: u32,
     pub offset: u32,
+}
+
+/// A puzzle found while resolving a short id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IdHit {
+    pub puzzle_id: String,
+    pub clue_count: u8,
+    pub created_at: String,
+}
+
+/// Result of looking up a full id or a hexadecimal prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdLookup {
+    One(String),
+    None,
+    Many { total: i64, hits: Vec<IdHit> },
 }
 
 pub struct Bank {
@@ -415,6 +432,53 @@ impl Bank {
             });
         }
         Ok(steps)
+    }
+
+    /// Resolve a full id or a hexadecimal prefix.
+    ///
+    /// A 64-character id matches one row or none. A shorter prefix matches
+    /// every id that starts with it. More than one match is [`IdLookup::Many`]
+    /// so the caller can ask for more of the id.
+    pub fn lookup_id(&self, id: &str) -> Result<IdLookup, Error> {
+        if id.len() == 64 {
+            return Ok(if self.get(id)?.is_some() {
+                IdLookup::One(id.to_string())
+            } else {
+                IdLookup::None
+            });
+        }
+        let pattern = format!("{id}%");
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM puzzles WHERE puzzle_id LIKE ?1",
+            params![pattern],
+            |row| row.get(0),
+        )?;
+        if total == 0 {
+            return Ok(IdLookup::None);
+        }
+        if total == 1 {
+            let puzzle_id: String = self.conn.query_row(
+                "SELECT puzzle_id FROM puzzles WHERE puzzle_id LIKE ?1",
+                params![pattern],
+                |row| row.get(0),
+            )?;
+            return Ok(IdLookup::One(puzzle_id));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT puzzle_id, clue_count, created_at FROM puzzles
+             WHERE puzzle_id LIKE ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 8",
+        )?;
+        let rows = stmt.query_map(params![pattern], |row| {
+            Ok(IdHit {
+                puzzle_id: row.get(0)?,
+                clue_count: row.get::<_, i64>(1)? as u8,
+                created_at: row.get(2)?,
+            })
+        })?;
+        let hits = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(IdLookup::Many { total, hits })
     }
 
     fn canonical_exists(&self, key: &str) -> Result<bool, Error> {
