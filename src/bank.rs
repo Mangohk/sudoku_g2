@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{named_params, params, Connection};
 use sha2::{Digest, Sha256};
 
 use crate::exact_cover::solve;
@@ -37,6 +37,74 @@ pub struct PuzzleRecord {
     pub trace_catalog_rev: Option<String>,
     pub skills_used: Option<String>,
     pub solvability: Option<String>,
+}
+
+/// Default SQLite path used by the CLI and the local web UI.
+pub const DEFAULT_DATABASE: &str = "puzzles.sqlite";
+
+const DEFAULT_PAGE: u32 = 24;
+const MAX_PAGE: u32 = 100;
+
+/// How a nullable text column is filtered.
+///
+/// `Contains` is a case-insensitive substring match. It is how a later solver
+/// can store several skill ids in one text value and still match one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldFilter {
+    Any,
+    Unset,
+    Equals(String),
+    Contains(String),
+}
+
+/// Filters for [`Bank::list_puzzles`]. Results are newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PuzzleQuery {
+    pub clue_min: u8,
+    pub clue_max: u8,
+    pub created_after: Option<String>,
+    pub created_before: Option<String>,
+    pub skills_used: FieldFilter,
+    pub solvability: FieldFilter,
+    pub hardest_technique: FieldFilter,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+impl Default for PuzzleQuery {
+    fn default() -> Self {
+        Self {
+            clue_min: 0,
+            clue_max: 81,
+            created_after: None,
+            created_before: None,
+            skills_used: FieldFilter::Any,
+            solvability: FieldFilter::Any,
+            hardest_technique: FieldFilter::Any,
+            limit: DEFAULT_PAGE,
+            offset: 0,
+        }
+    }
+}
+
+/// One row in a puzzle list. The solution and the step bodies stay on the detail read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PuzzleSummary {
+    pub puzzle_id: String,
+    pub givens: String,
+    pub clue_count: u8,
+    pub created_at: String,
+    pub skills_used: Option<String>,
+    pub solvability: Option<String>,
+    pub step_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PuzzlePage {
+    pub puzzles: Vec<PuzzleSummary>,
+    pub total: i64,
+    pub limit: u32,
+    pub offset: u32,
 }
 
 pub struct Bank {
@@ -110,6 +178,101 @@ impl Bank {
         Ok(InsertResult::Stored {
             puzzle_id,
             clue_count,
+        })
+    }
+
+    /// List stored puzzles, newest first.
+    ///
+    /// `hardest_technique` has no column yet. [`FieldFilter::Any`] and
+    /// [`FieldFilter::Unset`] match every row, and any other value matches
+    /// none. `skills_used` and `solvability` match the stored text, so a null
+    /// value is included only when the filter is [`FieldFilter::Any`] or
+    /// [`FieldFilter::Unset`].
+    pub fn list_puzzles(&self, query: &PuzzleQuery) -> Result<PuzzlePage, Error> {
+        if query.clue_min > query.clue_max || query.clue_max > 81 {
+            return Err(Error::InvalidQuery(
+                "clue_min and clue_max must satisfy 0 <= clue_min <= clue_max <= 81".into(),
+            ));
+        }
+        let limit = if query.limit == 0 {
+            DEFAULT_PAGE
+        } else {
+            query.limit.min(MAX_PAGE)
+        };
+        let skills_mode = filter_mode(&query.skills_used);
+        let skills_value = filter_value(&query.skills_used);
+        let skills_like = filter_like(&query.skills_used);
+        let solv_mode = filter_mode(&query.solvability);
+        let solv_value = filter_value(&query.solvability);
+        let solv_like = filter_like(&query.solvability);
+        let hard_mode = filter_mode(&query.hardest_technique);
+        let created_after = query.created_after.as_deref();
+        let created_before = query.created_before.as_deref();
+        let clue_min = i64::from(query.clue_min);
+        let clue_max = i64::from(query.clue_max);
+        let limit_param = i64::from(limit);
+        let offset_param = i64::from(query.offset);
+
+        let total: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM puzzles WHERE {PUZZLE_FILTER}"),
+            named_params! {
+                ":clue_min": clue_min,
+                ":clue_max": clue_max,
+                ":created_after": created_after,
+                ":created_before": created_before,
+                ":skills_mode": skills_mode,
+                ":skills_value": skills_value,
+                ":skills_like": skills_like,
+                ":solv_mode": solv_mode,
+                ":solv_value": solv_value,
+                ":solv_like": solv_like,
+                ":hard_mode": hard_mode,
+            },
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT puzzle_id, givens, clue_count, created_at, skills_used, solvability,
+                    (SELECT COUNT(*) FROM steps s WHERE s.puzzle_id = puzzles.puzzle_id) AS step_count
+             FROM puzzles
+             WHERE {PUZZLE_FILTER}
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT :limit OFFSET :offset"
+        ))?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":clue_min": clue_min,
+                ":clue_max": clue_max,
+                ":created_after": created_after,
+                ":created_before": created_before,
+                ":skills_mode": skills_mode,
+                ":skills_value": skills_value,
+                ":skills_like": skills_like,
+                ":solv_mode": solv_mode,
+                ":solv_value": solv_value,
+                ":solv_like": solv_like,
+                ":hard_mode": hard_mode,
+                ":limit": limit_param,
+                ":offset": offset_param,
+            },
+            |row| {
+                Ok(PuzzleSummary {
+                    puzzle_id: row.get(0)?,
+                    givens: row.get(1)?,
+                    clue_count: row.get::<_, i64>(2)? as u8,
+                    created_at: row.get(3)?,
+                    skills_used: row.get(4)?,
+                    solvability: row.get(5)?,
+                    step_count: row.get::<_, i64>(6)? as u64,
+                })
+            },
+        )?;
+        let puzzles = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(PuzzlePage {
+            puzzles,
+            total,
+            limit,
+            offset: query.offset,
         })
     }
 
@@ -318,6 +481,67 @@ impl Bank {
         )?;
         Ok(())
     }
+}
+
+/// `hardest_technique` is not a column. Unset and any stay true for every row.
+/// A requested technique matches nothing until a later phase stores one.
+const PUZZLE_FILTER: &str = "
+clue_count >= :clue_min AND clue_count <= :clue_max
+AND (:created_after IS NULL OR created_at >= :created_after)
+AND (:created_before IS NULL OR created_at <= :created_before)
+AND (
+    :skills_mode = 'any'
+    OR (:skills_mode = 'unset' AND skills_used IS NULL)
+    OR (:skills_mode = 'equals' AND skills_used = :skills_value)
+    OR (:skills_mode = 'contains' AND skills_used LIKE :skills_like ESCAPE '\\')
+)
+AND (
+    :solv_mode = 'any'
+    OR (:solv_mode = 'unset' AND solvability IS NULL)
+    OR (:solv_mode = 'equals' AND solvability = :solv_value)
+    OR (:solv_mode = 'contains' AND solvability LIKE :solv_like ESCAPE '\\')
+)
+AND (
+    :hard_mode = 'any'
+    OR :hard_mode = 'unset'
+)
+";
+
+fn filter_mode(filter: &FieldFilter) -> &'static str {
+    match filter {
+        FieldFilter::Any => "any",
+        FieldFilter::Unset => "unset",
+        FieldFilter::Equals(value) if value.is_empty() => "any",
+        FieldFilter::Equals(_) => "equals",
+        FieldFilter::Contains(value) if value.is_empty() => "any",
+        FieldFilter::Contains(_) => "contains",
+    }
+}
+
+fn filter_value(filter: &FieldFilter) -> String {
+    match filter {
+        FieldFilter::Equals(value) | FieldFilter::Contains(value) => value.clone(),
+        FieldFilter::Any | FieldFilter::Unset => String::new(),
+    }
+}
+
+fn filter_like(filter: &FieldFilter) -> String {
+    match filter {
+        FieldFilter::Contains(value) if !value.is_empty() => like_contains(value),
+        _ => "%".to_string(),
+    }
+}
+
+fn like_contains(value: &str) -> String {
+    let mut pattern = String::from('%');
+    for ch in value.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
 }
 
 fn validate_step(step: &Step) -> Result<(), Error> {
@@ -590,6 +814,103 @@ mod tests {
         assert!(step_names.contains(&"reason_observation".to_string()));
         assert!(step_names.contains(&"candidates_after".to_string()));
         assert!(step_names.contains(&"pattern_json".to_string()));
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn list_filters_by_clues_time_and_stored_text_newest_first() {
+        let path = temp_db("list");
+        let mut bank = Bank::open(&path).unwrap();
+        let InsertResult::Stored {
+            puzzle_id: older, ..
+        } = bank.insert_puzzle(&complete_puzzle()).unwrap()
+        else {
+            panic!("expected the full puzzle to be stored");
+        };
+        let mut rng = StdRng::seed_from_u64(2);
+        let solution = fill_grid(&mut rng).unwrap();
+        let mut givens = solution;
+        givens.clear_index(0);
+        let InsertResult::Stored {
+            puzzle_id: newer, ..
+        } = bank.insert_puzzle(&Puzzle { givens, solution }).unwrap()
+        else {
+            panic!("expected the 80-clue puzzle to be stored");
+        };
+        bank.conn
+            .execute(
+                "UPDATE puzzles SET created_at = '2020-01-01T00:00:00Z' WHERE puzzle_id = ?1",
+                params![older],
+            )
+            .unwrap();
+        bank.conn
+            .execute(
+                "UPDATE puzzles SET created_at = '2024-06-01T00:00:00Z', skills_used = '100%', solvability = 'game' WHERE puzzle_id = ?1",
+                params![newer],
+            )
+            .unwrap();
+
+        let page = bank.list_puzzles(&PuzzleQuery::default()).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.puzzles[0].puzzle_id, newer);
+        assert_eq!(page.puzzles[1].puzzle_id, older);
+        assert_eq!(page.puzzles[0].clue_count, 80);
+        assert_eq!(page.puzzles[0].step_count, 0);
+
+        let mut clues = PuzzleQuery::default();
+        clues.clue_min = 81;
+        assert_eq!(
+            bank.list_puzzles(&clues).unwrap().puzzles[0].puzzle_id,
+            older
+        );
+
+        let mut dated = PuzzleQuery::default();
+        dated.created_after = Some("2024-01-01T00:00:00Z".into());
+        assert_eq!(
+            bank.list_puzzles(&dated).unwrap().puzzles[0].puzzle_id,
+            newer
+        );
+
+        let mut skills = PuzzleQuery::default();
+        skills.skills_used = FieldFilter::Contains("100%".into());
+        assert_eq!(bank.list_puzzles(&skills).unwrap().total, 1);
+        skills.skills_used = FieldFilter::Contains("100".into());
+        assert_eq!(bank.list_puzzles(&skills).unwrap().total, 1);
+        skills.skills_used = FieldFilter::Unset;
+        let unset = bank.list_puzzles(&skills).unwrap();
+        assert_eq!(unset.total, 1);
+        assert_eq!(unset.puzzles[0].puzzle_id, older);
+
+        let mut solvability = PuzzleQuery::default();
+        solvability.solvability = FieldFilter::Equals("game".into());
+        assert_eq!(bank.list_puzzles(&solvability).unwrap().total, 1);
+        solvability.solvability = FieldFilter::Equals("appendix".into());
+        assert_eq!(bank.list_puzzles(&solvability).unwrap().total, 0);
+
+        let mut technique = PuzzleQuery::default();
+        technique.hardest_technique = FieldFilter::Contains("naked_single".into());
+        assert_eq!(bank.list_puzzles(&technique).unwrap().total, 0);
+        technique.hardest_technique = FieldFilter::Unset;
+        assert_eq!(bank.list_puzzles(&technique).unwrap().total, 2);
+
+        let mut wide = PuzzleQuery::default();
+        wide.limit = 500;
+        assert_eq!(bank.list_puzzles(&wide).unwrap().limit, 100);
+        wide.limit = 0;
+        assert_eq!(bank.list_puzzles(&wide).unwrap().limit, 24);
+
+        let mut backwards = PuzzleQuery::default();
+        backwards.clue_min = 40;
+        backwards.clue_max = 10;
+        assert!(matches!(
+            bank.list_puzzles(&backwards),
+            Err(Error::InvalidQuery(_))
+        ));
+
+        assert_eq!(like_contains("100%"), "%100\\%%");
+        assert_eq!(like_contains("a_b"), "%a\\_b%");
 
         drop(bank);
         cleanup(&path);

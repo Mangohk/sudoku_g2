@@ -1,0 +1,685 @@
+// Thin client for the local Sudoku bank.
+// Grids and steps come from the API. This file does not solve a puzzle.
+
+const NO_STEPS = "No solving steps are stored for this puzzle.";
+
+const state = {
+  status: null,
+  puzzles: [],
+  total: 0,
+  limit: 24,
+  offset: 0,
+  selectedId: null,
+  detail: null,
+  stepCursor: 0,
+  showNotes: true,
+  announcedState: null,
+  announcedStored: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const cluesInput = $("clues");
+const minimalInput = $("minimal");
+const seedInput = $("seed");
+const startButton = $("start");
+const stopButton = $("stop");
+const list = $("puzzle-list");
+const listMeta = $("list-meta");
+const pager = $("pager");
+const detailBody = $("detail-body");
+const placeholder = $("detail-placeholder");
+const backButton = $("back");
+let defaultsApplied = false;
+let pollBusy = false;
+
+function el(tag, attrs, children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value != null) node.setAttribute(key, value);
+    }
+  }
+  for (const child of children || []) {
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (error) {
+      data = null;
+    }
+  }
+  if (!response.ok) {
+    const message = data && data.error ? data.error : text || response.statusText;
+    throw new Error(message);
+  }
+  return data;
+}
+
+function setNotice(message, isError) {
+  const notice = $("notice");
+  notice.textContent = message || "";
+  notice.classList.toggle("error", Boolean(isError) && Boolean(message));
+}
+
+function formatStored(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  const text = String(value).trim();
+  if (text.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item)).join(", ");
+    } catch (error) {
+      return text;
+    }
+  }
+  return text;
+}
+
+function formatTime(value) {
+  if (!value) return "Not stored";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(undefined, { hour12: false });
+}
+
+function formatCount(value) {
+  return value == null ? "—" : String(value);
+}
+
+function lineDigits(line) {
+  const digits = [];
+  for (const char of String(line || "")) {
+    if (char === "." || char === "0") digits.push(0);
+    else if (char >= "1" && char <= "9") digits.push(Number(char));
+  }
+  while (digits.length < 81) digits.push(0);
+  return digits.slice(0, 81);
+}
+
+function boxClass(index) {
+  const row = Math.floor(index / 9);
+  const col = index % 9;
+  const classes = [];
+  if (col % 3 === 2 && col !== 8) classes.push("vr");
+  if (row % 3 === 2 && row !== 8) classes.push("hb");
+  return classes;
+}
+
+function noteGrid(mask) {
+  const wrap = el("span", { class: "notes" });
+  for (let digit = 1; digit <= 9; digit += 1) {
+    const on = typeof mask === "number" && (mask & (1 << (digit - 1))) !== 0;
+    wrap.append(el("i", null, [on ? String(digit) : ""]));
+  }
+  return wrap;
+}
+
+function drawBoard(digits, options) {
+  const classes = ["board"];
+  if (options.mini) classes.push("mini");
+  if (options.replay) classes.push("replay");
+  const board = el("div", { class: classes.join(" "), role: "grid", "aria-label": options.label });
+  const given = options.given || [];
+  for (let index = 0; index < 81; index += 1) {
+    const digit = digits[index] || 0;
+    const cellClass = ["cell", ...boxClass(index)];
+    if (options.highlight && options.highlight[index]) cellClass.push(options.highlight[index]);
+    if (digit && given[index]) cellClass.push("given");
+    else if (digit && options.solution) cellClass.push("solved");
+    else if (digit && options.replay) cellClass.push("placed");
+    const cell = el("span", { class: cellClass.filter(Boolean).join(" "), role: "gridcell" });
+    if (digit) {
+      cell.append(el("b", null, [String(digit)]));
+    } else if (options.notes && options.showNotes && options.notes[index] != null) {
+      cell.append(noteGrid(options.notes[index]));
+    }
+    board.append(cell);
+  }
+  return board;
+}
+
+function filtersAreDefault() {
+  return (
+    $("clue-min").value === "0" &&
+    $("clue-max").value === "81" &&
+    !$("created-after").value &&
+    !$("created-before").value &&
+    $("skills-mode").value === "any" &&
+    $("solvability").value === "any" &&
+    $("technique-mode").value === "any"
+  );
+}
+
+function filterParams() {
+  const params = new URLSearchParams();
+  params.set("clue_min", $("clue-min").value || "0");
+  params.set("clue_max", $("clue-max").value || "81");
+  if ($("created-after").value) params.set("created_after", $("created-after").value);
+  if ($("created-before").value) params.set("created_before", $("created-before").value);
+  const skillsMode = $("skills-mode").value;
+  if (skillsMode === "unset") params.set("skills_used", "unset");
+  if (skillsMode === "contains" && $("skills-value").value.trim()) {
+    params.set("skills_used", $("skills-value").value.trim());
+  }
+  const solvability = $("solvability").value;
+  if (solvability !== "any") params.set("solvability", solvability);
+  const techniqueMode = $("technique-mode").value;
+  if (techniqueMode === "unset") params.set("hardest_technique", "unset");
+  if (techniqueMode === "contains" && $("technique-value").value.trim()) {
+    params.set("hardest_technique", $("technique-value").value.trim());
+  }
+  params.set("limit", String(state.limit));
+  params.set("offset", String(state.offset));
+  return params;
+}
+
+function syncFilterInputs() {
+  $("skills-value").disabled = $("skills-mode").value !== "contains";
+  $("technique-value").disabled = $("technique-mode").value !== "contains";
+}
+
+function renderStatus() {
+  const status = state.status;
+  if (!status) return;
+  if (!defaultsApplied) {
+    cluesInput.value = status.clues;
+    minimalInput.checked = Boolean(status.minimal);
+    defaultsApplied = true;
+  }
+  const busy = status.state === "running" || status.state === "stopping";
+  startButton.disabled = busy;
+  stopButton.disabled = status.state === "stopped";
+  cluesInput.disabled = busy || minimalInput.checked;
+  minimalInput.disabled = busy;
+  seedInput.disabled = busy;
+  const labels = { running: "Running", stopping: "Stopping", stopped: "Stopped" };
+  const pill = $("pill");
+  pill.textContent = labels[status.state] || status.state;
+  pill.className = `pill ${status.state || "stopped"}`;
+  $("activity").textContent = activityText(status);
+  $("stat-attempts").textContent = formatCount(status.attempts);
+  $("stat-stored").textContent = formatCount(status.stored);
+  $("stat-skipped").textContent = formatCount(status.skipped);
+  $("stat-bank").textContent = formatCount(status.bank_count);
+  $("database").textContent = status.database ? `Database ${status.database}` : "";
+  $("run-seed").textContent = status.seed ? `This run's seed: ${status.seed}` : "";
+  const error = $("last-error");
+  if (status.last_error) {
+    error.hidden = false;
+    error.textContent =
+      status.errors > 1 ? `${status.last_error} (${status.errors} errors)` : status.last_error;
+  } else {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  if (status.state !== state.announcedState || status.stored !== state.announcedStored) {
+    state.announcedState = status.state;
+    state.announcedStored = status.stored;
+    $("live").textContent = `${pill.textContent}. ${formatCount(status.stored)} stored this run. ${formatCount(status.bank_count)} in the bank.`;
+  }
+}
+
+function activityText(status) {
+  if (status.state === "stopping") {
+    return "Stopping after the current attempt. An unfinished puzzle is not written.";
+  }
+  if (status.state === "running" && status.activity === "storing") return "Writing the puzzle into the bank.";
+  if (status.state === "running") return "Generating an attempt.";
+  if (status.attempts > 0) return "Stopped. Start again to keep filling the bank.";
+  return "Stopped.";
+}
+
+async function refreshStatus() {
+  state.status = await api("/api/status");
+  renderStatus();
+}
+
+async function refreshList() {
+  const data = await api(`/api/puzzles?${filterParams().toString()}`);
+  state.puzzles = data.puzzles || [];
+  state.total = data.total || 0;
+  state.limit = data.limit || state.limit;
+  state.offset = data.offset || 0;
+  listMeta.textContent =
+    state.total === 1 ? "Newest first · 1 puzzle" : `Newest first · ${state.total} puzzles`;
+  renderList();
+  renderPager();
+}
+
+function renderList() {
+  list.replaceChildren();
+  if (state.puzzles.length === 0) {
+    const message =
+      state.total === 0 && filtersAreDefault()
+        ? "No puzzles stored yet. Start generation to fill the bank."
+        : "No puzzles match these filters.";
+    list.append(el("p", { class: "empty" }, [message]));
+    return;
+  }
+  for (const puzzle of state.puzzles) {
+    const card = el("button", {
+      type: "button",
+      class: puzzle.puzzle_id === state.selectedId ? "card selected" : "card",
+    });
+    card.append(drawBoard(lineDigits(puzzle.givens), { mini: true, label: "Givens preview" }));
+    const text = el("span", null, []);
+    text.append(el("h3", null, [`${puzzle.clue_count} clues`]));
+    const steps =
+      puzzle.step_count > 0
+        ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
+        : "No steps";
+    text.append(el("p", null, [formatTime(puzzle.created_at)]));
+    text.append(el("p", null, [`Skills: ${formatStored(puzzle.skills_used)}`]));
+    text.append(el("p", null, [`Solvability: ${formatStored(puzzle.solvability)}`]));
+    text.append(el("p", null, [`Technique: ${formatStored(puzzle.hardest_technique)} · ${steps}`]));
+    card.append(text);
+    card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
+    list.append(card);
+  }
+}
+
+function renderPager() {
+  pager.replaceChildren();
+  const from = state.total === 0 ? 0 : state.offset + 1;
+  const to = Math.min(state.offset + state.puzzles.length, state.total);
+  pager.append(el("p", null, [`${from}–${to} of ${state.total}`]));
+  const prev = el("button", { type: "button" }, ["Previous"]);
+  prev.disabled = state.offset <= 0;
+  prev.addEventListener("click", () => {
+    state.offset = Math.max(0, state.offset - state.limit);
+    refreshList().catch((error) => setNotice(error.message, true));
+  });
+  const next = el("button", { type: "button" }, ["Next"]);
+  next.disabled = state.offset + state.limit >= state.total;
+  next.addEventListener("click", () => {
+    state.offset += state.limit;
+    refreshList().catch((error) => setNotice(error.message, true));
+  });
+  pager.append(prev, next);
+}
+
+function puzzleIdFromHash() {
+  const match = location.hash.match(/^#\/p\/([0-9a-fA-F]{64})$/);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function openPuzzle(id) {
+  const next = `#/p/${id}`;
+  if (location.hash !== next) location.hash = next;
+  else loadDetail(id);
+}
+
+function showList() {
+  if (location.hash && location.hash !== "#/" && location.hash !== "#") location.hash = "#/";
+  else clearDetail();
+}
+
+function syncLayout() {
+  document.body.classList.toggle("showing-detail", Boolean(state.selectedId));
+  backButton.hidden = !state.selectedId;
+}
+
+function clearDetail() {
+  state.selectedId = null;
+  state.detail = null;
+  syncLayout();
+  placeholder.hidden = false;
+  detailBody.hidden = true;
+  detailBody.replaceChildren();
+  renderList();
+}
+
+async function loadDetail(id) {
+  state.selectedId = id;
+  syncLayout();
+  placeholder.hidden = true;
+  detailBody.hidden = false;
+  try {
+    const detail = await api(`/api/puzzles/${encodeURIComponent(id)}`);
+    if (state.selectedId !== id) return;
+    const same =
+      state.detail &&
+      state.detail.puzzle_id === detail.puzzle_id &&
+      (state.detail.steps || []).length === (detail.steps || []).length;
+    state.stepCursor = same ? state.stepCursor : 0;
+    state.detail = detail;
+    renderDetail();
+    renderList();
+  } catch (error) {
+    state.detail = null;
+    detailBody.replaceChildren(el("p", { class: "empty" }, [error.message]));
+  }
+}
+
+function renderDetail() {
+  const detail = state.detail;
+  if (!detail) return;
+  const focusId = document.activeElement && document.activeElement.id;
+  const given = lineDigits(detail.givens);
+  const solution = lineDigits(detail.solution);
+  detailBody.replaceChildren();
+  const meta = el("dl", { class: "meta" });
+  meta.append(metaRow("Clues", String(detail.clue_count)));
+  meta.append(metaRow("Created", formatTime(detail.created_at)));
+  meta.append(metaRow("Solvability", formatStored(detail.solvability)));
+  meta.append(metaRow("Skills", formatStored(detail.skills_used)));
+  meta.append(metaRow("Technique", formatStored(detail.hardest_technique)));
+  meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
+  meta.append(metaRow("Steps", String((detail.steps || []).length)));
+  meta.append(metaRow("Id", detail.puzzle_id));
+  detailBody.append(meta);
+  const key = el("details", null, [el("summary", null, ["Canonical key"])]);
+  key.append(el("p", { class: "mono" }, [detail.canonical_key || ""]));
+  detailBody.append(key);
+
+  const boards = el("div", { class: "boards" });
+  boards.append(figure("Givens", drawBoard(given, { label: "Givens", given })));
+  boards.append(
+    figure(
+      "Stored solution",
+      drawBoard(solution, { label: "Stored solution", given, solution: true }),
+    ),
+  );
+  detailBody.append(boards);
+
+  const steps = detail.steps || [];
+  const section = el("section", { class: "steps" });
+  section.append(el("h3", null, ["Solving steps"]));
+  if (steps.length === 0) {
+    section.append(
+      el("div", { class: "empty-steps" }, [
+        el("p", null, [NO_STEPS]),
+        el("p", null, [
+          "The grids above are the stored givens and the stored unique solution. This page does not solve the puzzle to invent a trace.",
+        ]),
+      ]),
+    );
+  } else {
+    section.append(renderReplay(detail, given));
+  }
+  detailBody.append(section);
+  if (focusId) {
+    const node = document.getElementById(focusId);
+    if (node) node.focus();
+  }
+}
+
+function metaRow(term, value) {
+  const fragment = document.createDocumentFragment();
+  fragment.append(el("dt", null, [term]), el("dd", { class: "mono" }, [value]));
+  return fragment;
+}
+
+function figure(caption, board) {
+  return el("figure", null, [el("figcaption", null, [caption]), board]);
+}
+
+function replayModel(detail, cursor) {
+  const digits = lineDigits(detail.givens);
+  const steps = detail.steps || [];
+  for (let index = 0; index <= cursor && index < steps.length; index += 1) {
+    for (const place of steps[index].placements || []) {
+      const cell = place.r * 9 + place.c;
+      if (cell >= 0 && cell < 81 && place.d >= 1 && place.d <= 9) digits[cell] = place.d;
+    }
+  }
+  const step = steps[cursor] || {};
+  const highlight = new Array(81).fill("");
+  mark(highlight, step.eliminations, "elimination");
+  mark(highlight, step.pattern, "pattern");
+  mark(highlight, step.placements, "placement");
+  const notes =
+    Array.isArray(step.candidates_after) && step.candidates_after.length === 81
+      ? step.candidates_after
+      : null;
+  return { digits, highlight, notes, step };
+}
+
+function mark(highlight, cells, name) {
+  for (const cell of cells || []) {
+    const index = cell.r * 9 + cell.c;
+    if (index >= 0 && index < 81) highlight[index] = name;
+  }
+}
+
+function renderReplay(detail, given) {
+  const wrap = el("div", null, []);
+  const cursor = Math.min(Math.max(state.stepCursor, 0), detail.steps.length - 1);
+  state.stepCursor = cursor;
+  const model = replayModel(detail, cursor);
+  const tools = el("div", { class: "step-tools" });
+  tools.append(stepButton("step-first", "First", () => moveStep(-detail.steps.length)));
+  tools.append(stepButton("step-prev", "Previous", () => moveStep(-1)));
+  tools.append(el("span", { id: "step-pos" }, [`Step ${cursor + 1} of ${detail.steps.length}`]));
+  tools.append(stepButton("step-next", "Next", () => moveStep(1)));
+  tools.append(stepButton("step-last", "Last", () => moveStep(detail.steps.length)));
+  wrap.append(tools);
+  const notesToggle = el("label", { class: "check" }, []);
+  const notesInput = el("input", { id: "show-notes", type: "checkbox" });
+  notesInput.checked = state.showNotes;
+  notesInput.addEventListener("change", () => {
+    state.showNotes = notesInput.checked;
+    renderDetail();
+  });
+  notesToggle.append(notesInput, document.createTextNode(" Show candidates"));
+  wrap.append(notesToggle);
+  wrap.append(
+    el("ul", { class: "legend" }, [
+      el("li", null, [el("i", { class: "swatch pattern" }), "Pattern"]),
+      el("li", null, [el("i", { class: "swatch placement" }), "Placement"]),
+      el("li", null, [el("i", { class: "swatch elimination" }), "Elimination"]),
+    ]),
+  );
+  wrap.append(
+    drawBoard(model.digits, {
+      replay: true,
+      label: `Board after step ${cursor + 1}`,
+      given,
+      highlight: model.highlight,
+      notes: model.notes,
+      showNotes: state.showNotes,
+    }),
+  );
+  wrap.append(renderReason(model.step));
+  const items = el("ol", { class: "step-list" });
+  detail.steps.forEach((step, index) => {
+    const button = el("button", { type: "button" }, [
+      `${index + 1}. ${step.skill_id || "step"} — ${clip(step.reason && step.reason.short, 80)}`,
+    ]);
+    if (index === cursor) button.classList.add("selected");
+    button.addEventListener("click", () => {
+      state.stepCursor = index;
+      renderDetail();
+    });
+    items.append(el("li", null, [button]));
+  });
+  wrap.append(items);
+  return wrap;
+}
+
+function stepButton(id, label, onClick) {
+  const button = el("button", { type: "button", id }, [label]);
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function moveStep(delta) {
+  if (!state.detail || !state.detail.steps || !state.detail.steps.length) return;
+  const next = Math.min(Math.max(state.stepCursor + delta, 0), state.detail.steps.length - 1);
+  if (next === state.stepCursor) return;
+  state.stepCursor = next;
+  renderDetail();
+}
+
+function renderReason(step) {
+  const reason = (step && step.reason) || {};
+  const box = el("article", { class: "reason" });
+  const skill = [step && step.skill_id, step && step.template_id].filter(Boolean).join(" · ");
+  if (skill) box.append(el("p", { class: "eyebrow" }, [skill]));
+  if (reason.short) box.append(el("h3", null, [reason.short]));
+  let any = Boolean(reason.short);
+  for (const [label, key] of [
+    ["Observation", "observation"],
+    ["Deduction", "deduction"],
+    ["Action", "action"],
+    ["Detail", "detailed"],
+  ]) {
+    if (reason[key]) {
+      any = true;
+      const paragraph = el("p", null, []);
+      paragraph.append(el("span", { class: "label" }, [label]));
+      paragraph.append(document.createTextNode(reason[key]));
+      box.append(paragraph);
+    }
+  }
+  if (!any) box.append(el("p", null, ["This step has no reason text."]));
+  const facts = {
+    facts: step ? step.facts ?? null : null,
+    pattern: (step && step.pattern) || [],
+    placements: (step && step.placements) || [],
+    eliminations: (step && step.eliminations) || [],
+  };
+  const details = el("details", null, [el("summary", null, ["Stored step data"])]);
+  details.append(el("pre", null, [JSON.stringify(facts, null, 2)]));
+  box.append(details);
+  return box;
+}
+
+function clip(text, max) {
+  const value = String(text || "");
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+async function startGeneration() {
+  setNotice("", false);
+  const clues = Number(cluesInput.value);
+  if (!Number.isInteger(clues) || clues < 0 || clues > 81) {
+    setNotice("Clues must be a whole number from 0 to 81.", true);
+    return;
+  }
+  const seed = seedInput.value.trim();
+  if (seed !== "" && !/^\d+$/.test(seed)) {
+    setNotice("Seed must be a whole number, or blank for a random one.", true);
+    return;
+  }
+  const payload = { clues, minimal: minimalInput.checked };
+  if (seed !== "") payload.seed = seed;
+  try {
+    state.status = await api("/api/generate/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    renderStatus();
+    await refreshList();
+  } catch (error) {
+    setNotice(error.message, true);
+  }
+}
+
+async function stopGeneration() {
+  setNotice("", false);
+  try {
+    state.status = await api("/api/generate/stop", { method: "POST" });
+    renderStatus();
+    await refreshList();
+  } catch (error) {
+    setNotice(error.message, true);
+  }
+}
+
+function resetFilters() {
+  $("clue-min").value = "0";
+  $("clue-max").value = "81";
+  $("created-after").value = "";
+  $("created-before").value = "";
+  $("skills-mode").value = "any";
+  $("skills-value").value = "";
+  $("solvability").value = "any";
+  $("technique-mode").value = "any";
+  $("technique-value").value = "";
+  syncFilterInputs();
+  state.offset = 0;
+  refreshList().catch((error) => setNotice(error.message, true));
+}
+
+async function poll() {
+  if (pollBusy) return;
+  pollBusy = true;
+  try {
+    const previousBank = state.status ? state.status.bank_count : null;
+    const previousStored = state.status ? state.status.stored : null;
+    await refreshStatus();
+    if (state.status.bank_count !== previousBank || state.status.stored !== previousStored) {
+      await refreshList();
+    }
+  } catch (error) {
+    setNotice(error.message, true);
+  } finally {
+    pollBusy = false;
+  }
+}
+
+function bindEvents() {
+  startButton.addEventListener("click", () => startGeneration());
+  stopButton.addEventListener("click", () => stopGeneration());
+  minimalInput.addEventListener("change", () => renderStatus());
+  $("filters").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const min = Number($("clue-min").value);
+    const max = Number($("clue-max").value);
+    if (min > max) {
+      setNotice("Clue minimum cannot be above the maximum.", true);
+      return;
+    }
+    setNotice("", false);
+    state.offset = 0;
+    refreshList().catch((error) => setNotice(error.message, true));
+  });
+  $("reset-filters").addEventListener("click", () => resetFilters());
+  $("refresh").addEventListener("click", () => {
+    refreshList().catch((error) => setNotice(error.message, true));
+  });
+  $("skills-mode").addEventListener("change", syncFilterInputs);
+  $("technique-mode").addEventListener("change", syncFilterInputs);
+  backButton.addEventListener("click", () => showList());
+  window.addEventListener("hashchange", () => {
+    const id = puzzleIdFromHash();
+    if (id) loadDetail(id);
+    else clearDetail();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (!state.detail || !state.detail.steps || !state.detail.steps.length) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      moveStep(1);
+    }
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveStep(-1);
+    }
+  });
+}
+
+async function boot() {
+  bindEvents();
+  syncFilterInputs();
+  state.selectedId = puzzleIdFromHash();
+  await refreshStatus();
+  await refreshList();
+  if (state.selectedId) await loadDetail(state.selectedId);
+  else syncLayout();
+  setInterval(poll, 1000);
+}
+
+boot().catch((error) => setNotice(error.message, true));

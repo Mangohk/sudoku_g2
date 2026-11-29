@@ -1,10 +1,11 @@
-//! Phase 1 of Sudoku Generator 2.
+//! Sudoku Generator 2.
 //!
 //! The generator fills a 9×9 grid, digs clues while DLX proves there is still
 //! one solution, and stores the puzzle through SQLite intake. Intake keeps the
 //! original grid and rejects any later puzzle with the same min-lex
-//! automorphism key. Skill solving, solvability layers, and the local web UI
-//! are later phases. This crate does not classify puzzles by skill, band, or score.
+//! automorphism key. `serve` exposes that bank on a loopback web UI. Skill
+//! solving is still a later phase. This crate does not classify puzzles by
+//! skill, band, or score.
 
 mod bank;
 mod catalog;
@@ -14,11 +15,17 @@ mod grid;
 mod solver;
 mod symmetry;
 mod trace;
+pub mod web;
 
-pub use bank::{Bank, InsertResult, PuzzleRecord};
+pub use bank::{
+    Bank, FieldFilter, InsertResult, PuzzlePage, PuzzleQuery, PuzzleRecord, PuzzleSummary,
+    DEFAULT_DATABASE,
+};
 pub use catalog::{Technique, TechniqueFamily, APPENDIX, GAME};
 pub use exact_cover::{solve, SolveResult};
-pub use generate::{generate_into, generate_one, BatchReport, GenerateOptions, Puzzle};
+pub use generate::{
+    generate_into, generate_one, random_seed, BatchReport, GenerateOptions, Puzzle, DEFAULT_CLUES,
+};
 pub use grid::Grid;
 pub use solver::SolveWithTrace;
 pub use symmetry::{
@@ -43,6 +50,8 @@ pub enum Error {
     NoSolution,
     InvalidTransform(&'static str),
     InvalidStep(String),
+    /// A list filter or server setting is outside the accepted range.
+    InvalidQuery(String),
     Io(std::io::Error),
     Database(rusqlite::Error),
 }
@@ -62,6 +71,7 @@ impl fmt::Display for Error {
             Error::NoSolution => write!(f, "the exact-cover search found no solution"),
             Error::InvalidTransform(msg) => write!(f, "invalid transform: {msg}"),
             Error::InvalidStep(msg) => write!(f, "invalid solving step: {msg}"),
+            Error::InvalidQuery(msg) => write!(f, "{msg}"),
             Error::Io(err) => write!(f, "io error: {err}"),
             Error::Database(err) => write!(f, "database error: {err}"),
         }

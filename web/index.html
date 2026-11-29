@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sudoku Generator 2</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip" href="#control">Skip to controls</a>
+  <header class="top">
+    <div class="wrap">
+      <p class="eyebrow">On this computer</p>
+      <h1>Sudoku Generator 2</h1>
+      <p class="lede">Generate unique puzzles into the local bank, then open a puzzle to see its grid, stored solution, and any saved steps.</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="control" class="card-block">
+      <div class="control-head">
+        <h2>Generator</h2>
+        <p id="pill" class="pill stopped">Stopped</p>
+      </div>
+      <p id="activity">Stopped.</p>
+      <p id="live" class="sr-only" aria-live="polite"></p>
+      <div class="actions">
+        <label for="clues">Clues
+          <input id="clues" type="number" min="0" max="81" value="36">
+        </label>
+        <label class="check" for="minimal">
+          <input id="minimal" type="checkbox">
+          Minimal
+        </label>
+        <label for="seed">Seed
+          <input id="seed" type="text" inputmode="numeric" autocomplete="off" placeholder="random">
+        </label>
+        <button type="button" id="start" class="primary">Start</button>
+        <button type="button" id="stop" class="danger" disabled>Stop</button>
+      </div>
+      <dl class="stats">
+        <div><dt>Attempts</dt><dd id="stat-attempts">0</dd></div>
+        <div><dt>Stored</dt><dd id="stat-stored">0</dd></div>
+        <div><dt>Skipped</dt><dd id="stat-skipped">0</dd></div>
+        <div><dt>In bank</dt><dd id="stat-bank">0</dd></div>
+      </dl>
+      <p id="run-seed" class="fine"></p>
+      <p id="database" class="fine"></p>
+      <p id="last-error" class="error" hidden></p>
+      <p id="notice" role="status"></p>
+    </section>
+
+    <section class="card-block" aria-labelledby="filter-heading">
+      <h2 id="filter-heading">Filters</h2>
+      <form id="filters">
+        <label for="clue-min">Clues from
+          <input id="clue-min" type="number" min="0" max="81" value="0">
+        </label>
+        <label for="clue-max">Clues to
+          <input id="clue-max" type="number" min="0" max="81" value="81">
+        </label>
+        <label for="created-after">Created after
+          <input id="created-after" type="date">
+        </label>
+        <label for="created-before">Created before
+          <input id="created-before" type="date">
+        </label>
+        <label for="skills-mode">Skills
+          <select id="skills-mode">
+            <option value="any">Any</option>
+            <option value="unset">Unset</option>
+            <option value="contains">Contains</option>
+          </select>
+        </label>
+        <label for="skills-value">Skill text
+          <input id="skills-value" type="text" placeholder="skill id" disabled>
+        </label>
+        <label for="solvability">Solvability
+          <select id="solvability">
+            <option value="any">Any</option>
+            <option value="unset">Unset</option>
+            <option value="game">game</option>
+            <option value="appendix">appendix</option>
+            <option value="engine_only">engine_only</option>
+          </select>
+        </label>
+        <label for="technique-mode">Hardest technique
+          <select id="technique-mode">
+            <option value="any">Any</option>
+            <option value="unset">Unset</option>
+            <option value="contains">Contains</option>
+          </select>
+        </label>
+        <label for="technique-value">Technique text
+          <input id="technique-value" type="text" placeholder="technique id" disabled>
+        </label>
+        <div class="filter-actions">
+          <button type="submit" class="primary">Apply filters</button>
+          <button type="button" id="reset-filters">Reset</button>
+          <button type="button" id="refresh">Refresh</button>
+        </div>
+      </form>
+      <p id="filter-hint" class="hint">Dates are inclusive. Skill, solvability, and technique filters read stored text. Those fields are empty today: choose Unset to keep those puzzles, or enter text to match only rows that already have it.</p>
+    </section>
+
+    <div id="browser">
+      <section id="list-pane" class="card-block" aria-labelledby="list-heading">
+        <div class="pane-head">
+          <h2 id="list-heading">Puzzles</h2>
+          <p id="list-meta">Newest first</p>
+        </div>
+        <div id="puzzle-list"></div>
+        <div id="pager" class="pager"></div>
+      </section>
+      <section id="detail" class="card-block" aria-labelledby="detail-heading">
+        <div class="pane-head">
+          <h2 id="detail-heading">Puzzle</h2>
+          <button type="button" id="back" hidden>Back to list</button>
+        </div>
+        <p id="detail-placeholder">Select a puzzle to see its givens, stored solution, and any solving steps.</p>
+        <div id="detail-body" hidden></div>
+      </section>
+    </div>
+  </main>
+  <script src="/app.js"></script>
+  <noscript>This page needs JavaScript to talk to the local API.</noscript>
+</body>
+</html>
