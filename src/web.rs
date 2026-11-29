@@ -24,13 +24,22 @@ use rand::SeedableRng;
 use serde::Serialize;
 use tokio::net::TcpListener;
 
-use crate::bank::{Bank, FieldFilter, PuzzlePage, PuzzleQuery, PuzzleRecord};
+use crate::bank::{Bank, FieldFilter, IdHit, IdLookup, PuzzlePage, PuzzleQuery, PuzzleRecord};
 use crate::generate::{generate_one_cancellable, random_seed, GenerateOptions};
 use crate::trace::Step;
 use crate::{Error, InsertResult};
 
 /// Port used when `serve` is started without `--port`.
 pub const DEFAULT_PORT: u16 = 8876;
+
+/// Attempts one Start performs before it stops, when the request omits a limit.
+pub const DEFAULT_RUN_LIMIT: u32 = 10;
+
+/// Largest this-run limit the API accepts. A run is never unbounded.
+pub const MAX_RUN_LIMIT: u32 = 1000;
+
+/// Hong Kong is UTC+8 all year, so a calendar day there starts at 16:00 the previous UTC day.
+const HK_OFFSET_HOURS: i64 = 8;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -85,6 +94,8 @@ struct LiveStatus {
     clues: u8,
     minimal: bool,
     database: String,
+    run_limit: u32,
+    stopped_by: StopCause,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -103,6 +114,14 @@ enum Activity {
     Storing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StopCause {
+    None,
+    Requested,
+    Limit,
+}
+
 #[derive(Serialize)]
 struct StatusResponse {
     state: RunState,
@@ -117,6 +136,8 @@ struct StatusResponse {
     clues: u8,
     minimal: bool,
     database: String,
+    run_limit: u32,
+    stopped_by: StopCause,
     bank_count: Option<i64>,
 }
 
@@ -134,6 +155,8 @@ impl StatusResponse {
             clues: live.clues,
             minimal: live.minimal,
             database: live.database,
+            run_limit: live.run_limit,
+            stopped_by: live.stopped_by,
             bank_count,
         }
     }
@@ -148,6 +171,7 @@ enum Command {
 struct Job {
     target_clues: Option<u8>,
     seed: u64,
+    limit: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,6 +201,7 @@ struct StartRequest {
     clues: Option<u8>,
     minimal: Option<bool>,
     seed: Option<u64>,
+    limit: Option<u32>,
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -211,6 +236,8 @@ struct ListResponse {
     total: i64,
     limit: u32,
     offset: u32,
+    /// True when a hardest-technique value was requested. That field is not stored.
+    technique_unavailable: bool,
 }
 
 #[derive(Serialize)]
@@ -250,6 +277,8 @@ impl Server {
                 clues: defaults.clues,
                 minimal: defaults.minimal,
                 database: database.display().to_string(),
+                run_limit: DEFAULT_RUN_LIMIT,
+                stopped_by: StopCause::None,
             }),
         });
         let worker_db = database.clone();
@@ -333,9 +362,11 @@ impl Server {
         }
         let minimal = request.minimal.unwrap_or(self.inner.defaults.minimal);
         let seed = request.seed.unwrap_or_else(random_seed);
+        let limit = request.limit.unwrap_or(DEFAULT_RUN_LIMIT);
         let job = Job {
             target_clues: if minimal { None } else { Some(clues) },
             seed,
+            limit,
         };
         // The status lock also covers the cancel flag and the command send, so
         // a stop cannot clear a start that has not been published yet.
@@ -354,6 +385,8 @@ impl Server {
         status.seed = Some(seed.to_string());
         status.clues = clues;
         status.minimal = minimal;
+        status.run_limit = limit;
+        status.stopped_by = StopCause::None;
         if self.inner.tx.send(Command::Start(job)).is_err() {
             status.state = RunState::Stopped;
             status.activity = Activity::Idle;
@@ -400,7 +433,7 @@ fn worker_loop(
                     break;
                 }
             }
-            Ok(Command::Stop) => finish_job(&shared),
+            Ok(Command::Stop) => finish_job(&shared, StopCause::Requested),
             Ok(Command::Shutdown) | Err(_) => break,
         }
     }
@@ -414,11 +447,11 @@ fn run_job(
     job: Job,
 ) -> JobEnd {
     if matches!(poll(rx, stop), PollCmd::Exit) {
-        finish_job(shared);
+        finish_job(shared, StopCause::Requested);
         return JobEnd::Exit;
     }
     if stop.load(Ordering::SeqCst) {
-        finish_job(shared);
+        finish_job(shared, StopCause::Requested);
         return JobEnd::Finished;
     }
     let mut bank = match Bank::open(database) {
@@ -432,20 +465,29 @@ fn run_job(
     let options = GenerateOptions {
         target_clues: job.target_clues,
     };
+    let mut cause = StopCause::Requested;
     loop {
         match poll(rx, stop) {
             PollCmd::Exit => {
-                finish_job(shared);
+                finish_job(shared, StopCause::Requested);
                 return JobEnd::Exit;
             }
             PollCmd::Stop => break,
             PollCmd::Continue => {}
         }
+        if attempts_so_far(shared) >= u64::from(job.limit) {
+            cause = if stop.load(Ordering::SeqCst) {
+                StopCause::Requested
+            } else {
+                StopCause::Limit
+            };
+            break;
+        }
         set_activity(shared, Activity::Generating);
         let generated = generate_one_cancellable(&mut rng, &options, stop);
         match poll(rx, stop) {
             PollCmd::Exit => {
-                finish_job(shared);
+                finish_job(shared, StopCause::Requested);
                 return JobEnd::Exit;
             }
             PollCmd::Stop => break,
@@ -475,7 +517,7 @@ fn run_job(
             }
         }
     }
-    finish_job(shared);
+    finish_job(shared, cause);
     JobEnd::Finished
 }
 
@@ -496,10 +538,18 @@ fn poll(rx: &Receiver<Command>, stop: &AtomicBool) -> PollCmd {
     }
 }
 
-fn finish_job(shared: &Shared) {
+fn finish_job(shared: &Shared, cause: StopCause) {
     let mut status = lock(&shared.status);
+    if status.state == RunState::Stopped {
+        return;
+    }
     status.state = RunState::Stopped;
     status.activity = Activity::Idle;
+    status.stopped_by = cause;
+}
+
+fn attempts_so_far(shared: &Shared) -> u64 {
+    lock(&shared.status).attempts
 }
 
 fn fail_job(shared: &Shared, message: String) {
@@ -584,43 +634,85 @@ async fn get_puzzles(State(server): State<Server>, Query(params): Query<ListPara
         Ok(query) => query,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, &message),
     };
+    let technique_unavailable = matches!(
+        query.hardest_technique,
+        FieldFilter::Contains(_) | FieldFilter::Equals(_)
+    );
     match Bank::open(&server.inner.database).and_then(|bank| bank.list_puzzles(&query)) {
-        Ok(page) => Json(list_response(page)).into_response(),
+        Ok(page) => Json(list_response(page, technique_unavailable)).into_response(),
         Err(Error::InvalidQuery(message)) => json_error(StatusCode::BAD_REQUEST, &message),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
 async fn get_puzzle(State(server): State<Server>, AxumPath(id): AxumPath<String>) -> Response {
-    match puzzle_detail(&server, &id) {
-        Ok(Some(detail)) => Json(detail).into_response(),
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "puzzle not found"),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    match lookup_puzzle(&server, &id) {
+        Ok(PuzzleLookup::Found(detail)) => Json(detail).into_response(),
+        Ok(PuzzleLookup::Missing(message)) => json_error(StatusCode::NOT_FOUND, &message),
+        Ok(PuzzleLookup::Ambiguous { message, matches }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": message, "matches": matches })),
+        )
+            .into_response(),
+        Err(LookupError::Rejected(message)) => json_error(StatusCode::BAD_REQUEST, &message),
+        Err(LookupError::Database(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
+        }
     }
 }
 
-fn puzzle_detail(server: &Server, id: &str) -> Result<Option<DetailResponse>, Error> {
-    let Some(id) = normalize_puzzle_id(id) else {
-        return Ok(None);
-    };
-    let bank = Bank::open(&server.inner.database)?;
-    let Some(record) = bank.get(&id)? else {
-        return Ok(None);
-    };
-    let steps = bank.steps(&id)?;
-    Ok(Some(detail_response(record, steps)))
+enum PuzzleLookup {
+    Found(DetailResponse),
+    Missing(String),
+    Ambiguous {
+        message: String,
+        matches: Vec<IdHit>,
+    },
 }
 
-fn normalize_puzzle_id(id: &str) -> Option<String> {
-    let id = id.trim().to_ascii_lowercase();
-    if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Some(id)
-    } else {
-        None
+enum LookupError {
+    Rejected(String),
+    Database(Error),
+}
+
+fn lookup_puzzle(server: &Server, raw: &str) -> Result<PuzzleLookup, LookupError> {
+    let id = raw.trim();
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(LookupError::Rejected(
+            "That is not a puzzle id. Use the short id on a puzzle card, or the full id.".into(),
+        ));
+    }
+    if id.len() < 4 || id.len() > 64 {
+        return Err(LookupError::Rejected(
+            "Enter at least 4 characters of the puzzle id, or the full id.".into(),
+        ));
+    }
+    let id = id.to_ascii_lowercase();
+    let bank = Bank::open(&server.inner.database).map_err(LookupError::Database)?;
+    match bank.lookup_id(&id).map_err(LookupError::Database)? {
+        IdLookup::One(puzzle_id) => {
+            let record = bank
+                .get(&puzzle_id)
+                .map_err(LookupError::Database)?
+                .ok_or_else(|| {
+                    LookupError::Database(Error::InvalidQuery("puzzle disappeared".into()))
+                })?;
+            let steps = bank.steps(&puzzle_id).map_err(LookupError::Database)?;
+            Ok(PuzzleLookup::Found(detail_response(record, steps)))
+        }
+        IdLookup::None => Ok(PuzzleLookup::Missing(if id.len() == 64 {
+            format!("No puzzle has id {id}.")
+        } else {
+            format!("No puzzle starts with {id}.")
+        })),
+        IdLookup::Many { total, hits } => Ok(PuzzleLookup::Ambiguous {
+            message: format!("{total} puzzles start with {id}. Enter more of the id."),
+            matches: hits,
+        }),
     }
 }
 
-fn list_response(page: PuzzlePage) -> ListResponse {
+fn list_response(page: PuzzlePage, technique_unavailable: bool) -> ListResponse {
     ListResponse {
         puzzles: page
             .puzzles
@@ -639,6 +731,7 @@ fn list_response(page: PuzzlePage) -> ListResponse {
         total: page.total,
         limit: page.limit,
         offset: page.offset,
+        technique_unavailable,
     }
 }
 
@@ -668,6 +761,7 @@ fn parse_start(bytes: &[u8]) -> Result<StartRequest, String> {
             clues: None,
             minimal: None,
             seed: None,
+            limit: None,
         });
     }
     let value: serde_json::Value = serde_json::from_slice(bytes)
@@ -688,11 +782,25 @@ fn parse_start(bytes: &[u8]) -> Result<StartRequest, String> {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(json_u64(value)?),
     };
+    let limit = match object.get("limit") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(json_range(value, "limit", 1, u64::from(MAX_RUN_LIMIT))?),
+    };
     Ok(StartRequest {
         clues,
         minimal,
         seed,
+        limit,
     })
+}
+
+fn json_range(value: &serde_json::Value, name: &str, min: u64, max: u64) -> Result<u32, String> {
+    let number =
+        json_u64(value).map_err(|_| format!("{name} must be an integer from {min} to {max}"))?;
+    if !(min..=max).contains(&number) {
+        return Err(format!("{name} must be an integer from {min} to {max}"));
+    }
+    Ok(number as u32)
 }
 
 fn json_u8(value: &serde_json::Value, name: &str, max: u8) -> Result<u8, String> {
@@ -749,15 +857,36 @@ fn optional_bound(
     }
 }
 
+fn normalize_query_text(text: &str) -> String {
+    text.trim()
+        .chars()
+        .map(|ch| match ch {
+            ' ' | '-' => '_',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
 fn normalize_created_bound(field: &str, value: &str, end_of_day: bool) -> Result<String, String> {
     let value = value.trim();
     if is_calendar_date(value) {
-        let time = if end_of_day {
-            "T23:59:59Z"
+        // Inclusive Hong Kong calendar day. UTC midnight would drop puzzles
+        // whose local date is already the next day.
+        let year: i32 = value[0..4].parse().unwrap_or(1970);
+        let month: u32 = value[5..7].parse().unwrap_or(1);
+        let day: u32 = value[8..10].parse().unwrap_or(1);
+        let end_hour = u32::try_from(23 - HK_OFFSET_HOURS).unwrap_or(15);
+        let start_hour = u32::try_from(24 - HK_OFFSET_HOURS).unwrap_or(16);
+        return if end_of_day {
+            Ok(format!(
+                "{year:04}-{month:02}-{day:02}T{end_hour:02}:59:59Z"
+            ))
         } else {
-            "T00:00:00Z"
+            let (year, month, day) = previous_calendar_day(year, month, day);
+            Ok(format!(
+                "{year:04}-{month:02}-{day:02}T{start_hour:02}:00:00Z"
+            ))
         };
-        return Ok(format!("{value}{time}"));
     }
     let stamp = if value.ends_with('Z') || value.ends_with('z') {
         &value[..value.len() - 1]
@@ -770,6 +899,31 @@ fn normalize_created_bound(field: &str, value: &str, end_of_day: bool) -> Result
     Err(format!(
         "{field} must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ"
     ))
+}
+
+fn previous_calendar_day(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    if day > 1 {
+        return (year, month, day - 1);
+    }
+    if month > 1 {
+        let previous = month - 1;
+        return (year, previous, days_in_month(year, previous));
+    }
+    (year - 1, 12, 31)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 fn is_calendar_date(value: &str) -> bool {
@@ -813,7 +967,7 @@ fn text_filter(value: Option<&str>) -> FieldFilter {
     match value.map(str::trim).filter(|text| !text.is_empty()) {
         None | Some("any") => FieldFilter::Any,
         Some("unset") => FieldFilter::Unset,
-        Some(text) => FieldFilter::Contains(text.to_string()),
+        Some(text) => FieldFilter::Contains(normalize_query_text(text)),
     }
 }
 
@@ -834,14 +988,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_bounds_cover_an_inclusive_day() {
+    fn date_bounds_are_inclusive_hong_kong_days() {
         assert_eq!(
-            normalize_created_bound("created_after", "2024-03-05", false).unwrap(),
-            "2024-03-05T00:00:00Z"
+            normalize_created_bound("created_after", "2026-11-30", false).unwrap(),
+            "2026-11-29T16:00:00Z"
         );
         assert_eq!(
-            normalize_created_bound("created_before", "2024-03-05", true).unwrap(),
-            "2024-03-05T23:59:59Z"
+            normalize_created_bound("created_before", "2026-11-30", true).unwrap(),
+            "2026-11-30T15:59:59Z"
+        );
+        assert_eq!(
+            normalize_created_bound("created_after", "2024-03-01", false).unwrap(),
+            "2024-02-29T16:00:00Z"
+        );
+        assert_eq!(
+            normalize_created_bound("created_after", "2026-03-01", false).unwrap(),
+            "2026-02-28T16:00:00Z"
         );
         assert_eq!(
             normalize_created_bound("created_after", "2024-03-05T01:02:03Z", false).unwrap(),
@@ -853,12 +1015,36 @@ mod tests {
 
     #[test]
     fn start_body_accepts_a_string_seed_and_rejects_bad_clues() {
-        let body = parse_start(br#"{"clues":40,"minimal":true,"seed":"12"}"#).unwrap();
+        let body = parse_start(br#"{"clues":40,"minimal":true,"seed":"12","limit":10}"#).unwrap();
         assert_eq!(body.clues, Some(40));
         assert_eq!(body.minimal, Some(true));
         assert_eq!(body.seed, Some(12));
+        assert_eq!(body.limit, Some(10));
         assert!(parse_start(br#"{"clues":90}"#).is_err());
+        assert!(parse_start(br#"{"limit":0}"#).is_err());
+        assert!(parse_start(br#"{"limit":1001}"#).is_err());
         assert!(parse_start(b"[]").is_err());
-        assert!(parse_start(b"").unwrap().seed.is_none());
+        let empty = parse_start(b"").unwrap();
+        assert!(empty.seed.is_none());
+        assert!(empty.limit.is_none());
+    }
+
+    #[test]
+    fn replay_buttons_disable_when_they_would_not_move() {
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("firstButton.disabled = cursor <= 0"));
+        assert!(js.contains("previousButton.disabled = cursor <= 0"));
+        assert!(js.contains("nextButton.disabled = cursor >= lastStep"));
+        assert!(js.contains("lastButton.disabled = cursor >= lastStep"));
+    }
+
+    #[test]
+    fn step_title_uses_ink_on_the_card() {
+        let css = include_str!("../web/style.css");
+        let js = include_str!("../web/app.js");
+        assert!(js.contains("step-skill"));
+        assert!(!js.contains("eyebrow"));
+        let rule = css.split(".step-skill").nth(1).expect("step title rule");
+        assert!(rule.contains("#1c211e"));
     }
 }

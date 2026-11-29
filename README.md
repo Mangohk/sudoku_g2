@@ -49,11 +49,13 @@ cargo run -- serve --minimal
 | `--clues` | Clue target filled into the Start form. Default `36`. |
 | `--minimal` | Fill the Start form with minimal digging. |
 
-Start runs the same generator and intake as the one-shot command. A puzzle is
-stored only when DLX finds one solution, and a canonical duplicate is skipped.
-Stop is noticed between clue removals. The attempt in progress is dropped, so
-the bank never keeps a partial puzzle. Counts on the page are for the current
-run: attempts, stored, and skipped, plus the number of rows in the bank.
+Start runs the same generator and intake as the one-shot command, for at most
+the number in **This run** (default 10, at most 1000). A puzzle is stored only
+when DLX finds one solution, and a canonical duplicate is skipped. Stop is
+noticed between clue removals and still ends the run early. The attempt in
+progress is dropped, so the bank never keeps a partial puzzle. Counts on the
+page are for the current run: attempts, stored, and skipped, plus the number
+of rows in the bank.
 
 The one-shot command is unchanged. `generate` is optional when you pass flags:
 
@@ -62,11 +64,15 @@ cargo run -- --count 5 --seed 42
 cargo run -- generate --count 5 --seed 42 --minimal
 ```
 
-The puzzle list is newest first. Filter by clue count and creation date
-(dates are inclusive). Skill, solvability, and technique filters read stored
-text. Those values are null today: Unset keeps those rows, and any other text
-matches only rows that already contain it. There is no hardest-technique
-column yet, so choosing a technique matches nothing.
+The puzzle list is newest first. Each card shows a short id. Open by id accepts
+that short id or the full id; a bad id, a prefix that matches nothing, and a
+prefix that matches several puzzles each get a clear message.
+
+Filter by clue count and creation date. A date is an inclusive Hong Kong
+calendar day (`YYYY-MM-DD`, UTC+8), the same day shown on the cards. Skill and
+solvability filters read stored text. Not stored keeps rows whose value is
+empty. There is no hardest-technique column yet, so naming a technique matches
+nothing and the list says why.
 
 Open a puzzle to see the givens, the stored unique solution, the clue count,
 and the other stored fields. If `steps` has rows, the page replays that trace:

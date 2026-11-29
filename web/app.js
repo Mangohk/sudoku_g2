@@ -58,7 +58,9 @@ async function api(path, options) {
   }
   if (!response.ok) {
     const message = data && data.error ? data.error : text || response.statusText;
-    throw new Error(message);
+    const error = new Error(message);
+    error.payload = data;
+    throw error;
   }
   return data;
 }
@@ -67,6 +69,14 @@ function setNotice(message, isError) {
   const notice = $("notice");
   notice.textContent = message || "";
   notice.classList.toggle("error", Boolean(isError) && Boolean(message));
+}
+
+function formatSolvability(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  if (value === "game") return "Usual game skills";
+  if (value === "appendix") return "Needs an extra method";
+  if (value === "engine_only") return "Computer solver only";
+  return formatStored(value);
 }
 
 function formatStored(value) {
@@ -87,7 +97,18 @@ function formatTime(value) {
   if (!value) return "Not stored";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString(undefined, { hour12: false });
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Hong_Kong",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const part = (type) => parts.find((item) => item.type === type).value;
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
 }
 
 function formatCount(value) {
@@ -192,6 +213,7 @@ function renderStatus() {
   if (!defaultsApplied) {
     cluesInput.value = status.clues;
     minimalInput.checked = Boolean(status.minimal);
+    if (status.run_limit) $("run-limit").value = status.run_limit;
     defaultsApplied = true;
   }
   const busy = status.state === "running" || status.state === "stopping";
@@ -200,6 +222,7 @@ function renderStatus() {
   cluesInput.disabled = busy || minimalInput.checked;
   minimalInput.disabled = busy;
   seedInput.disabled = busy;
+  $("run-limit").disabled = busy;
   const labels = { running: "Running", stopping: "Stopping", stopped: "Stopped" };
   const pill = $("pill");
   pill.textContent = labels[status.state] || status.state;
@@ -232,7 +255,12 @@ function activityText(status) {
     return "Stopping after the current attempt. An unfinished puzzle is not written.";
   }
   if (status.state === "running" && status.activity === "storing") return "Writing the puzzle into the bank.";
-  if (status.state === "running") return "Generating an attempt.";
+  if (status.state === "running") {
+    return `Generating an attempt. This run stops after ${status.run_limit}.`;
+  }
+  if (status.stopped_by === "limit") {
+    return `Stopped after ${status.attempts} attempts, the maximum for this run.`;
+  }
   if (status.attempts > 0) return "Stopped. Start again to keep filling the bank.";
   return "Stopped.";
 }
@@ -246,6 +274,7 @@ async function refreshList() {
   const data = await api(`/api/puzzles?${filterParams().toString()}`);
   state.puzzles = data.puzzles || [];
   state.total = data.total || 0;
+  state.techniqueUnavailable = Boolean(data.technique_unavailable);
   state.limit = data.limit || state.limit;
   state.offset = data.offset || 0;
   listMeta.textContent =
@@ -257,28 +286,35 @@ async function refreshList() {
 function renderList() {
   list.replaceChildren();
   if (state.puzzles.length === 0) {
-    const message =
-      state.total === 0 && filtersAreDefault()
-        ? "No puzzles stored yet. Start generation to fill the bank."
-        : "No puzzles match these filters.";
+    let message = "No puzzles match these filters.";
+    if (state.total === 0 && filtersAreDefault()) {
+      message = "No puzzles stored yet. Start generation to fill the bank.";
+    } else if (state.techniqueUnavailable) {
+      message = "No puzzle has a hardest technique saved yet, so this filter matches nothing.";
+    }
     list.append(el("p", { class: "empty" }, [message]));
     return;
   }
   for (const puzzle of state.puzzles) {
+    const selected =
+      puzzle.puzzle_id === state.selectedId ||
+      (state.selectedId &&
+        state.selectedId.length < 64 &&
+        puzzle.puzzle_id.startsWith(state.selectedId));
     const card = el("button", {
       type: "button",
-      class: puzzle.puzzle_id === state.selectedId ? "card selected" : "card",
+      class: selected ? "card selected" : "card",
     });
     card.append(drawBoard(lineDigits(puzzle.givens), { mini: true, label: "Givens preview" }));
     const text = el("span", null, []);
-    text.append(el("h3", null, [`${puzzle.clue_count} clues`]));
+    text.append(el("h3", null, [puzzle.puzzle_id.slice(0, 12)]));
     const steps =
       puzzle.step_count > 0
         ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
         : "No steps";
-    text.append(el("p", null, [formatTime(puzzle.created_at)]));
+    text.append(el("p", null, [`${puzzle.clue_count} clues · ${formatTime(puzzle.created_at)}`]));
     text.append(el("p", null, [`Skills: ${formatStored(puzzle.skills_used)}`]));
-    text.append(el("p", null, [`Solvability: ${formatStored(puzzle.solvability)}`]));
+    text.append(el("p", null, [`How solved: ${formatSolvability(puzzle.solvability)}`]));
     text.append(el("p", null, [`Technique: ${formatStored(puzzle.hardest_technique)} · ${steps}`]));
     card.append(text);
     card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
@@ -306,15 +342,50 @@ function renderPager() {
   pager.append(prev, next);
 }
 
+function hashPuzzleToken() {
+  const match = location.hash.match(/^#\/p\/([^/?#]+)$/);
+  return match ? decodeURIComponent(match[1]).trim() : null;
+}
+
 function puzzleIdFromHash() {
-  const match = location.hash.match(/^#\/p\/([0-9a-fA-F]{64})$/);
-  return match ? match[1].toLowerCase() : null;
+  const token = hashPuzzleToken();
+  if (token && /^[0-9a-fA-F]{4,64}$/.test(token)) return token.toLowerCase();
+  return null;
+}
+
+function hashProblem() {
+  const token = hashPuzzleToken();
+  if (!token || puzzleIdFromHash()) return null;
+  if (!/^[0-9a-fA-F]+$/.test(token)) {
+    return "That is not a puzzle id. Use the short id on a puzzle card, or the full id.";
+  }
+  return "Enter at least 4 characters of the puzzle id, or the full id.";
 }
 
 function openPuzzle(id) {
   const next = `#/p/${id}`;
   if (location.hash !== next) location.hash = next;
   else loadDetail(id);
+}
+
+function showLookupProblem(message, matches) {
+  state.selectedId = hashPuzzleToken() || "lookup";
+  state.detail = null;
+  syncLayout();
+  placeholder.hidden = true;
+  detailBody.hidden = false;
+  detailBody.replaceChildren(el("p", { class: "empty" }, [message]));
+  if (matches && matches.length) {
+    const items = el("ul", { class: "step-list" });
+    for (const match of matches) {
+      const button = el("button", { type: "button" }, [
+        `${match.puzzle_id.slice(0, 12)} · ${match.clue_count} clues · ${formatTime(match.created_at)}`,
+      ]);
+      button.addEventListener("click", () => openPuzzle(match.puzzle_id));
+      items.append(el("li", null, [button]));
+    }
+    detailBody.append(items);
+  }
 }
 
 function showList() {
@@ -345,6 +416,10 @@ async function loadDetail(id) {
   try {
     const detail = await api(`/api/puzzles/${encodeURIComponent(id)}`);
     if (state.selectedId !== id) return;
+    if (detail.puzzle_id && detail.puzzle_id !== id) {
+      history.replaceState(null, "", `#/p/${detail.puzzle_id}`);
+      state.selectedId = detail.puzzle_id;
+    }
     const same =
       state.detail &&
       state.detail.puzzle_id === detail.puzzle_id &&
@@ -354,8 +429,8 @@ async function loadDetail(id) {
     renderDetail();
     renderList();
   } catch (error) {
-    state.detail = null;
-    detailBody.replaceChildren(el("p", { class: "empty" }, [error.message]));
+    const matches = error.payload && error.payload.matches;
+    showLookupProblem(error.message, matches);
   }
 }
 
@@ -366,20 +441,11 @@ function renderDetail() {
   const given = lineDigits(detail.givens);
   const solution = lineDigits(detail.solution);
   detailBody.replaceChildren();
-  const meta = el("dl", { class: "meta" });
-  meta.append(metaRow("Clues", String(detail.clue_count)));
-  meta.append(metaRow("Created", formatTime(detail.created_at)));
-  meta.append(metaRow("Solvability", formatStored(detail.solvability)));
-  meta.append(metaRow("Skills", formatStored(detail.skills_used)));
-  meta.append(metaRow("Technique", formatStored(detail.hardest_technique)));
-  meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
-  meta.append(metaRow("Steps", String((detail.steps || []).length)));
-  meta.append(metaRow("Id", detail.puzzle_id));
-  detailBody.append(meta);
-  const key = el("details", null, [el("summary", null, ["Canonical key"])]);
-  key.append(el("p", { class: "mono" }, [detail.canonical_key || ""]));
-  detailBody.append(key);
-
+  detailBody.append(
+    el("p", { class: "fine" }, [
+      `${detail.puzzle_id.slice(0, 12)} · ${detail.clue_count} clues · ${formatTime(detail.created_at)}`,
+    ]),
+  );
   const boards = el("div", { class: "boards" });
   boards.append(figure("Givens", drawBoard(given, { label: "Givens", given })));
   boards.append(
@@ -406,6 +472,21 @@ function renderDetail() {
     section.append(renderReplay(detail, given));
   }
   detailBody.append(section);
+  const meta = el("dl", { class: "meta" });
+  meta.append(metaRow("Clues", String(detail.clue_count)));
+  meta.append(metaRow("Created", formatTime(detail.created_at)));
+  meta.append(metaRow("How solved", formatSolvability(detail.solvability)));
+  meta.append(metaRow("Skills", formatStored(detail.skills_used)));
+  meta.append(metaRow("Technique", formatStored(detail.hardest_technique)));
+  meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
+  meta.append(metaRow("Steps", String((detail.steps || []).length)));
+  meta.append(metaRow("Id", detail.puzzle_id));
+  const facts = el("details", null, [el("summary", null, ["Stored details"])]);
+  facts.append(meta);
+  const key = el("p", { class: "mono" }, [detail.canonical_key || ""]);
+  facts.append(el("p", null, ["Canonical key"]));
+  facts.append(key);
+  detailBody.append(facts);
   if (focusId) {
     const node = document.getElementById(focusId);
     if (node) node.focus();
@@ -455,12 +536,21 @@ function renderReplay(detail, given) {
   const cursor = Math.min(Math.max(state.stepCursor, 0), detail.steps.length - 1);
   state.stepCursor = cursor;
   const model = replayModel(detail, cursor);
+  const lastStep = detail.steps.length - 1;
   const tools = el("div", { class: "step-tools" });
-  tools.append(stepButton("step-first", "First", () => moveStep(-detail.steps.length)));
-  tools.append(stepButton("step-prev", "Previous", () => moveStep(-1)));
+  const firstButton = stepButton("step-first", "First", () => moveStep(-detail.steps.length));
+  const previousButton = stepButton("step-prev", "Previous", () => moveStep(-1));
+  const nextButton = stepButton("step-next", "Next", () => moveStep(1));
+  const lastButton = stepButton("step-last", "Last", () => moveStep(detail.steps.length));
+  firstButton.disabled = cursor <= 0;
+  previousButton.disabled = cursor <= 0;
+  nextButton.disabled = cursor >= lastStep;
+  lastButton.disabled = cursor >= lastStep;
+  tools.append(firstButton);
+  tools.append(previousButton);
   tools.append(el("span", { id: "step-pos" }, [`Step ${cursor + 1} of ${detail.steps.length}`]));
-  tools.append(stepButton("step-next", "Next", () => moveStep(1)));
-  tools.append(stepButton("step-last", "Last", () => moveStep(detail.steps.length)));
+  tools.append(nextButton);
+  tools.append(lastButton);
   wrap.append(tools);
   const notesToggle = el("label", { class: "check" }, []);
   const notesInput = el("input", { id: "show-notes", type: "checkbox" });
@@ -523,7 +613,7 @@ function renderReason(step) {
   const reason = (step && step.reason) || {};
   const box = el("article", { class: "reason" });
   const skill = [step && step.skill_id, step && step.template_id].filter(Boolean).join(" · ");
-  if (skill) box.append(el("p", { class: "eyebrow" }, [skill]));
+  if (skill) box.append(el("p", { class: "step-skill" }, [skill]));
   if (reason.short) box.append(el("h3", null, [reason.short]));
   let any = Boolean(reason.short);
   for (const [label, key] of [
@@ -570,7 +660,12 @@ async function startGeneration() {
     setNotice("Seed must be a whole number, or blank for a random one.", true);
     return;
   }
-  const payload = { clues, minimal: minimalInput.checked };
+  const limit = Number($("run-limit").value);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    setNotice("This run must be a whole number from 1 to 1000.", true);
+    return;
+  }
+  const payload = { clues, minimal: minimalInput.checked, limit };
   if (seed !== "") payload.seed = seed;
   try {
     state.status = await api("/api/generate/start", {
@@ -640,6 +735,7 @@ function bindEvents() {
       setNotice("Clue minimum cannot be above the maximum.", true);
       return;
     }
+    if (!datesLookValid()) return;
     setNotice("", false);
     state.offset = 0;
     refreshList().catch((error) => setNotice(error.message, true));
@@ -651,11 +747,13 @@ function bindEvents() {
   $("skills-mode").addEventListener("change", syncFilterInputs);
   $("technique-mode").addEventListener("change", syncFilterInputs);
   backButton.addEventListener("click", () => showList());
-  window.addEventListener("hashchange", () => {
-    const id = puzzleIdFromHash();
-    if (id) loadDetail(id);
-    else clearDetail();
+  $("open-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const id = $("open-id").value.trim();
+    if (!id) return;
+    openPuzzle(id);
   });
+  window.addEventListener("hashchange", () => followHash());
   document.addEventListener("keydown", (event) => {
     if (!state.detail || !state.detail.steps || !state.detail.steps.length) return;
     const tag = document.activeElement && document.activeElement.tagName;
@@ -671,14 +769,34 @@ function bindEvents() {
   });
 }
 
+function datesLookValid() {
+  for (const id of ["created-after", "created-before"]) {
+    const value = $(id).value.trim();
+    if (value && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      setNotice("Dates must look like YYYY-MM-DD.", true);
+      return false;
+    }
+  }
+  return true;
+}
+
+function followHash() {
+  const problem = hashProblem();
+  if (problem) {
+    showLookupProblem(problem);
+    return;
+  }
+  const id = puzzleIdFromHash();
+  if (id) loadDetail(id);
+  else clearDetail();
+}
+
 async function boot() {
   bindEvents();
   syncFilterInputs();
-  state.selectedId = puzzleIdFromHash();
   await refreshStatus();
   await refreshList();
-  if (state.selectedId) await loadDetail(state.selectedId);
-  else syncLayout();
+  followHash();
   setInterval(poll, 1000);
 }
 
