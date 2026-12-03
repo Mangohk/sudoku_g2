@@ -101,6 +101,8 @@ pub struct RescanStatus {
     pub errors: u64,
     pub cursor_rowid: i64,
     pub last_error: Option<String>,
+    /// Full id of the puzzle named by `last_error`, when the failure was on one puzzle.
+    pub last_error_puzzle_id: Option<String>,
     pub target: String,
     pub catalog_stamp: String,
 }
@@ -163,7 +165,7 @@ pub fn start_rescan(
          ON CONFLICT(run_id) DO UPDATE SET
             status = 'running', pause_requested = 0, catalog_stamp = ?1, target = ?2,
             force = ?3, cursor_rowid = 0, updated = 0, unfinished = 0, skipped = 0,
-            errors = 0, last_error = NULL, updated_at = ?4",
+            errors = 0, last_error = NULL, last_error_puzzle_id = NULL, updated_at = ?4",
         params![
             request.enabled.stamp(),
             request.target.code(),
@@ -211,6 +213,16 @@ pub fn request_pause(path: &Path) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+/// Clear the stored rescan error. Counts and the saved cursor stay as they are.
+pub fn dismiss_rescan_error(path: &Path) -> Result<Option<RescanStatus>, Error> {
+    let bank = Bank::open(path)?;
+    bank.connection().execute(
+        "UPDATE rescan_runs SET last_error = NULL, last_error_puzzle_id = NULL, updated_at = ?1 WHERE run_id = 1",
+        params![stamp_now()],
+    )?;
+    load_status(&bank)
 }
 
 pub fn rescan_status(path: &Path) -> Result<Option<RescanStatus>, Error> {
@@ -270,7 +282,10 @@ fn drive(
         } else {
             match rescan_one(path, &puzzle_id, &givens, &solution, &solver) {
                 Ok(unfinished) => Outcome::Updated { unfinished },
-                Err(err) => Outcome::Failed(err.to_string()),
+                Err(err) => Outcome::Failed {
+                    puzzle_id: puzzle_id.clone(),
+                    message: err.to_string(),
+                },
             }
         };
         record_outcome(path, rowid, outcome)?;
@@ -284,7 +299,7 @@ fn drive(
 enum Outcome {
     Updated { unfinished: bool },
     Skipped,
-    Failed(String),
+    Failed { puzzle_id: String, message: String },
 }
 
 fn rescan_one(
@@ -311,10 +326,20 @@ fn rescan_one(
 
 fn record_outcome(path: &Path, rowid: i64, outcome: Outcome) -> Result<(), Error> {
     let bank = Bank::open(path)?;
-    let (updated, unfinished, skipped, errors, last_error) = match outcome {
-        Outcome::Updated { unfinished } => (1, i64::from(unfinished), 0, 0, None),
-        Outcome::Skipped => (0, 0, 1, 0, None),
-        Outcome::Failed(message) => (0, 0, 0, 1, Some(message)),
+    let (updated, unfinished, skipped, errors, last_error, error_id) = match outcome {
+        Outcome::Updated { unfinished } => (1, i64::from(unfinished), 0, 0, None, None),
+        Outcome::Skipped => (0, 0, 1, 0, None, None),
+        Outcome::Failed { puzzle_id, message } => {
+            let short = &puzzle_id[..puzzle_id.len().min(12)];
+            (
+                0,
+                0,
+                0,
+                1,
+                Some(format!("puzzle {short}: {message}")),
+                Some(puzzle_id),
+            )
+        }
     };
     bank.connection().execute(
         "UPDATE rescan_runs SET
@@ -324,7 +349,8 @@ fn record_outcome(path: &Path, rowid: i64, outcome: Outcome) -> Result<(), Error
             skipped = skipped + ?4,
             errors = errors + ?5,
             last_error = COALESCE(?6, last_error),
-            updated_at = ?7
+            last_error_puzzle_id = COALESCE(?7, last_error_puzzle_id),
+            updated_at = ?8
          WHERE run_id = 1",
         params![
             rowid,
@@ -333,6 +359,7 @@ fn record_outcome(path: &Path, rowid: i64, outcome: Outcome) -> Result<(), Error
             skipped,
             errors,
             last_error,
+            error_id,
             stamp_now()
         ],
     )?;
@@ -384,7 +411,8 @@ fn load_status(bank: &Bank) -> Result<Option<RescanStatus>, Error> {
     let row = bank
         .connection()
         .query_row(
-            "SELECT status, updated, unfinished, skipped, errors, cursor_rowid, last_error, target, catalog_stamp
+            "SELECT status, updated, unfinished, skipped, errors, cursor_rowid, last_error,
+                    last_error_puzzle_id, target, catalog_stamp
              FROM rescan_runs WHERE run_id = 1",
             [],
             |row| {
@@ -396,8 +424,9 @@ fn load_status(bank: &Bank) -> Result<Option<RescanStatus>, Error> {
                     errors: row.get::<_, i64>(4)? as u64,
                     cursor_rowid: row.get(5)?,
                     last_error: row.get(6)?,
-                    target: row.get(7)?,
-                    catalog_stamp: row.get(8)?,
+                    last_error_puzzle_id: row.get(7)?,
+                    target: row.get(8)?,
+                    catalog_stamp: row.get(9)?,
                 })
             },
         )
@@ -534,6 +563,72 @@ mod tests {
         }
         assert_eq!(seen, 3);
         assert!(request_pause(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rescan_error_names_the_puzzle_and_can_be_dismissed() {
+        let path = temp_db();
+        let mut bank = Bank::open(&path).unwrap();
+        let mut rng = StdRng::seed_from_u64(4);
+        let solution = fill_grid(&mut rng).unwrap();
+        let puzzle = Puzzle {
+            givens: solution,
+            solution,
+        };
+        let givens = puzzle.givens.to_line();
+        bank.insert_puzzle(&puzzle).unwrap();
+        let puzzle_id: String = bank
+            .connection()
+            .query_row(
+                "SELECT puzzle_id FROM puzzles WHERE givens = ?1",
+                params![givens],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut wrong = solution.to_line();
+        let flip = if wrong.starts_with('1') { '2' } else { '1' };
+        wrong.replace_range(0..1, &flip.to_string());
+        bank.connection()
+            .execute(
+                "UPDATE puzzles SET solution = ?1 WHERE puzzle_id = ?2",
+                params![wrong, puzzle_id],
+            )
+            .unwrap();
+        drop(bank);
+
+        let status = start_rescan(
+            &path,
+            &RescanRequest {
+                target: RescanTarget::All,
+                force: true,
+                enabled: EnabledSet::all(),
+            },
+            &RescanControl::new(),
+            true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(status.errors, 1);
+        assert_eq!(status.updated, 0);
+        let short = &puzzle_id[..12];
+        let message = status.last_error.unwrap();
+        assert!(message.contains(short), "{message}");
+        assert_eq!(
+            status.last_error_puzzle_id.as_deref(),
+            Some(puzzle_id.as_str())
+        );
+
+        let bank = Bank::open(&path).unwrap();
+        let record = bank.get(&puzzle_id).unwrap().unwrap();
+        assert_eq!(record.givens, givens);
+        assert_eq!(record.solution, wrong);
+        drop(bank);
+
+        let cleared = dismiss_rescan_error(&path).unwrap().unwrap();
+        assert!(cleared.last_error.is_none());
+        assert!(cleared.last_error_puzzle_id.is_none());
+        assert_eq!(cleared.errors, 1);
         let _ = std::fs::remove_file(&path);
     }
 }

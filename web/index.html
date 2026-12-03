@@ -77,7 +77,14 @@
         <div><dt>Errors</dt><dd id="rescan-errors">0</dd></div>
       </dl>
       <p class="hint">Start covers puzzles with no steps, and puzzles the game skills did not finish. Whole bank solves every row again. Pause keeps the place so Resume can continue.</p>
-      <p id="rescan-error" class="error" hidden></p>
+      <div id="rescan-error" class="rescan-error" hidden>
+        <p id="rescan-error-label"></p>
+        <p id="rescan-error-text"></p>
+        <p class="rescan-error-actions">
+          <button type="button" id="rescan-error-open">Open puzzle</button>
+          <button type="button" id="rescan-error-dismiss">Dismiss</button>
+        </p>
+      </div>
     </section>
 
     <section id="filters-section" class="card-block" aria-labelledby="filter-heading">
@@ -105,7 +112,7 @@
         <label for="skills-value">Skill name
           <input id="skills-value" type="text" placeholder="naked single" disabled>
         </label>
-        <label for="solvability">How it can be solved
+        <label class="wide" for="solvability">How it can be solved
           <select id="solvability" title="Saved only after a human-style solve. Not a difficulty score.">
             <option value="any">Any</option>
             <option value="unset">Not stored</option>

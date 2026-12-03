@@ -635,6 +635,7 @@ impl Bank {
                 skipped INTEGER NOT NULL DEFAULT 0,
                 errors INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
+                last_error_puzzle_id TEXT,
                 updated_at TEXT NOT NULL
             );
             ",
@@ -646,6 +647,21 @@ impl Bank {
         )?;
         self.migrate_candidate_bytes()?;
         self.ensure_hardest_column()?;
+        self.ensure_rescan_error_puzzle()?;
+        Ok(())
+    }
+
+    fn ensure_rescan_error_puzzle(&self) -> Result<(), Error> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(rescan_runs)")?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !names.is_empty() && !names.iter().any(|name| name == "last_error_puzzle_id") {
+            self.conn.execute(
+                "ALTER TABLE rescan_runs ADD COLUMN last_error_puzzle_id TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 

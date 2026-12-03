@@ -80,6 +80,64 @@ function formatSolvability(value) {
   return formatStored(value);
 }
 
+const SKILL_NAMES = {
+  full_house: "Full House",
+  naked_single: "Naked Single",
+  hidden_single: "Hidden Single",
+  pointing: "Pointing",
+  claiming: "Claiming",
+  naked_pair: "Naked Pair",
+  hidden_pair: "Hidden Pair",
+  naked_triple: "Naked Triple",
+  hidden_triple: "Hidden Triple",
+  xy_wing: "XY-Wing",
+  xyz_wing: "XYZ-Wing",
+  naked_quad: "Naked Quad",
+  hidden_quad: "Hidden Quad",
+  x_wing: "X-Wing",
+  w_wing: "W-Wing",
+  skyscraper: "Skyscraper",
+  two_string_kite: "2-String Kite",
+  turbot_fish: "Turbot Fish",
+  empty_rectangle: "Empty Rectangle",
+  wxyz_wing: "WXYZ-Wing",
+  finned_x_wing: "Finned X-Wing",
+  swordfish: "Swordfish",
+  remote_pairs: "Remote Pairs",
+  unique_rectangle: "Unique Rectangle",
+  finned_swordfish: "Finned Swordfish",
+  jellyfish: "Jellyfish",
+  hidden_avoidable_rectangle: "Hidden Rectangle",
+  bug_plus_one: "BUG+1",
+  simple_colors: "Simple Colours",
+  multi_colors: "Multi-Colours",
+  x_chain: "X-Chain",
+  xy_chain: "XY-Chain",
+  dlx_csp: "Dancing links (engine)",
+};
+
+function skillKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function skillName(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  const key = skillKey(value);
+  return SKILL_NAMES[key] || String(value).trim();
+}
+
+function formatSkillList(value) {
+  const text = formatStored(value);
+  if (text === "Not stored") return text;
+  return text
+    .split(",")
+    .map((part) => skillName(part))
+    .join(", ");
+}
+
 function formatStored(value) {
   if (value == null || String(value).trim() === "") return "Not stored";
   const text = String(value).trim();
@@ -314,9 +372,9 @@ function renderList() {
         ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
         : "No steps";
     text.append(el("p", null, [`${puzzle.clue_count} clues · ${formatTime(puzzle.created_at)}`]));
-    text.append(el("p", null, [`Skills: ${formatStored(puzzle.skills_used)}`]));
+    text.append(el("p", null, [`Skills: ${formatSkillList(puzzle.skills_used)}`]));
     text.append(el("p", null, [`How solved: ${formatSolvability(puzzle.solvability)}`]));
-    text.append(el("p", null, [`Technique: ${formatStored(puzzle.hardest_technique)} · ${steps}`]));
+    text.append(el("p", null, [`Technique: ${skillName(puzzle.hardest_technique)} · ${steps}`]));
     card.append(text);
     card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
     list.append(card);
@@ -343,6 +401,17 @@ function renderPager() {
   pager.append(prev, next);
 }
 
+function normalizePuzzleId(raw) {
+  let text = String(raw || "").trim();
+  text = text.replace(/^https?:\/\/\S*#/i, "#");
+  for (let guard = 0; guard < 6; guard += 1) {
+    const next = text.replace(/^(?:#\/p\/|\/p\/|#)+/i, "");
+    if (next === text) break;
+    text = next.trim();
+  }
+  return text;
+}
+
 function hashPuzzleToken() {
   const match = location.hash.match(/^#\/p\/([^/?#]+)$/);
   return match ? decodeURIComponent(match[1]).trim() : null;
@@ -364,9 +433,17 @@ function hashProblem() {
 }
 
 function openPuzzle(id) {
-  const next = `#/p/${id}`;
+  const normalized = normalizePuzzleId(id);
+  if (!/^[0-9a-fA-F]{4,64}$/.test(normalized)) {
+    $("open-id").value = normalized;
+    showLookupProblem("That is not a puzzle id. Use the short id on a puzzle card, or the full id.");
+    return;
+  }
+  const clean = normalized.toLowerCase();
+  $("open-id").value = clean;
+  const next = `#/p/${clean}`;
   if (location.hash !== next) location.hash = next;
-  else loadDetail(id);
+  else loadDetail(clean);
 }
 
 function showLookupProblem(message, matches) {
@@ -447,6 +524,13 @@ function renderDetail() {
       `${detail.puzzle_id.slice(0, 12)} · ${detail.clue_count} clues · ${formatTime(detail.created_at)}`,
     ]),
   );
+  if (detail.solvability === "engine_only") {
+    detailBody.append(
+      el("p", { class: "engine-banner" }, [
+        "The 32 game skills did not finish this puzzle. Steps marked Engine fallback were supplied by dancing links. They are not a human technique.",
+      ]),
+    );
+  }
   const boards = el("div", { class: "boards" });
   boards.append(figure("Givens", drawBoard(given, { label: "Givens", given })));
   boards.append(
@@ -477,8 +561,8 @@ function renderDetail() {
   meta.append(metaRow("Clues", String(detail.clue_count)));
   meta.append(metaRow("Created", formatTime(detail.created_at)));
   meta.append(metaRow("How solved", formatSolvability(detail.solvability)));
-  meta.append(metaRow("Skills", formatStored(detail.skills_used)));
-  meta.append(metaRow("Technique", formatStored(detail.hardest_technique)));
+  meta.append(metaRow("Skills", formatSkillList(detail.skills_used)));
+  meta.append(metaRow("Technique", skillName(detail.hardest_technique)));
   meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
   meta.append(metaRow("Steps", String((detail.steps || []).length)));
   meta.append(metaRow("Id", detail.puzzle_id));
@@ -581,10 +665,21 @@ function renderReplay(detail, given) {
   );
   wrap.append(renderReason(model.step));
   const items = el("ol", { class: "step-list" });
+  let engineHeading = false;
   detail.steps.forEach((step, index) => {
+    const engine = step.skill_id === "dlx_csp";
+    if (engine && !engineHeading) {
+      engineHeading = true;
+      items.append(
+        el("li", { class: "engine-heading" }, [
+          "Engine fallback, not a human technique",
+        ]),
+      );
+    }
     const button = el("button", { type: "button" }, [
-      `${index + 1}. ${step.skill_id || "step"} — ${clip(step.reason && step.reason.short, 80)}`,
+      `${index + 1}. ${skillName(step.skill_id)} — ${clip(step.reason && step.reason.short, 80)}`,
     ]);
+    if (engine) button.classList.add("engine");
     if (index === cursor) button.classList.add("selected");
     button.addEventListener("click", () => {
       state.stepCursor = index;
@@ -612,9 +707,16 @@ function moveStep(delta) {
 
 function renderReason(step) {
   const reason = (step && step.reason) || {};
-  const box = el("article", { class: "reason" });
-  const skill = [step && step.skill_id, step && step.template_id].filter(Boolean).join(" · ");
-  if (skill) box.append(el("p", { class: "step-skill" }, [skill]));
+  const engine = step && step.skill_id === "dlx_csp";
+  const box = el("article", { class: engine ? "reason engine" : "reason" });
+  if (engine) {
+    box.append(el("p", { class: "engine-badge" }, ["Engine fallback"]));
+    box.append(
+      el("p", { class: "engine-note" }, ["Not a human technique. Dancing links supplied this step."]),
+    );
+  }
+  const skill = skillName(step && step.skill_id);
+  if (skill && skill !== "Not stored") box.append(el("p", { class: "step-skill" }, [skill]));
   if (reason.short) box.append(el("h3", null, [reason.short]));
   let any = Boolean(reason.short);
   for (const [label, key] of [
@@ -721,12 +823,20 @@ function renderRescan(status) {
   $("rescan-pause").disabled = !running;
   $("rescan-resume").disabled = !paused;
   const error = $("rescan-error");
-  if (status && status.last_error) {
+  const message = status && status.last_error;
+  if (message) {
     error.hidden = false;
-    error.textContent = status.last_error;
+    $("rescan-error-label").textContent = running ? "This run" : "Previous run";
+    $("rescan-error-text").textContent = message;
+    const open = $("rescan-error-open");
+    const puzzleId = status.last_error_puzzle_id;
+    open.hidden = !puzzleId;
+    open.onclick = () => {
+      if (puzzleId) openPuzzle(puzzleId);
+    };
   } else {
     error.hidden = true;
-    error.textContent = "";
+    $("rescan-error-text").textContent = "";
   }
 }
 
@@ -753,14 +863,19 @@ async function poll() {
     const previousStored = state.status ? state.status.stored : null;
     await refreshStatus();
     const before = state.rescanUpdated;
+    const openId = state.selectedId;
     const rescan = await refreshRescan();
     state.rescanUpdated = rescan ? rescan.updated : 0;
+    const rescanMoved = state.rescanUpdated !== before;
     if (
       state.status.bank_count !== previousBank ||
       state.status.stored !== previousStored ||
-      state.rescanUpdated !== before
+      rescanMoved
     ) {
       await refreshList();
+    }
+    if (rescanMoved && openId && /^[0-9a-f]{4,64}$/.test(openId) && state.selectedId === openId) {
+      await loadDetail(openId);
     }
   } catch (error) {
     setNotice(error.message, true);
@@ -775,19 +890,27 @@ function bindEvents() {
   $("rescan-start").addEventListener("click", () => {
     postRescan("/api/rescan/start", { all: $("rescan-all").checked }).catch((error) => {
       $("rescan-error").hidden = false;
-      $("rescan-error").textContent = error.message;
+      $("rescan-error-label").textContent = "Could not start";
+      $("rescan-error-text").textContent = error.message;
     });
   });
   $("rescan-pause").addEventListener("click", () => {
     postRescan("/api/rescan/pause").catch((error) => {
       $("rescan-error").hidden = false;
-      $("rescan-error").textContent = error.message;
+      $("rescan-error-label").textContent = "Could not pause";
+      $("rescan-error-text").textContent = error.message;
     });
   });
   $("rescan-resume").addEventListener("click", () => {
     postRescan("/api/rescan/resume").catch((error) => {
       $("rescan-error").hidden = false;
-      $("rescan-error").textContent = error.message;
+      $("rescan-error-text").textContent = error.message;
+    });
+  });
+  $("rescan-error-dismiss").addEventListener("click", () => {
+    postRescan("/api/rescan/dismiss").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error-text").textContent = error.message;
     });
   });
   minimalInput.addEventListener("change", () => renderStatus());
@@ -845,6 +968,16 @@ function datesLookValid() {
 }
 
 function followHash() {
+  if (location.hash.startsWith("#/p/")) {
+    const cleaned = normalizePuzzleId(location.hash);
+    if (/^[0-9a-fA-F]{4,64}$/.test(cleaned)) {
+      const next = `#/p/${cleaned.toLowerCase()}`;
+      if (location.hash !== next) {
+        location.hash = next;
+        return;
+      }
+    }
+  }
   const problem = hashProblem();
   if (problem) {
     showLookupProblem(problem);
@@ -852,7 +985,9 @@ function followHash() {
   }
   const id = puzzleIdFromHash();
   if (id) loadDetail(id);
-  else clearDetail();
+  else if (location.hash.startsWith("#/p/")) {
+    showLookupProblem("That is not a puzzle id. Use the short id on a puzzle card, or the full id.");
+  } else clearDetail();
 }
 
 async function boot() {

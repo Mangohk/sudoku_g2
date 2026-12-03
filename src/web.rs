@@ -27,8 +27,8 @@ use tokio::net::TcpListener;
 use crate::bank::{Bank, FieldFilter, IdHit, IdLookup, PuzzlePage, PuzzleQuery, PuzzleRecord};
 use crate::generate::{generate_one_cancellable, random_seed, store_puzzle, GenerateOptions};
 use crate::rescan::{
-    request_pause, rescan_status, resume_rescan, start_rescan, RescanControl, RescanRequest,
-    RescanTarget,
+    dismiss_rescan_error, request_pause, rescan_status, resume_rescan, start_rescan, RescanControl,
+    RescanRequest, RescanTarget,
 };
 use crate::trace::Step;
 use crate::{Error, InsertResult};
@@ -318,6 +318,7 @@ impl Server {
             .route("/api/rescan/start", post(post_rescan_start))
             .route("/api/rescan/pause", post(post_rescan_pause))
             .route("/api/rescan/resume", post(post_rescan_resume))
+            .route("/api/rescan/dismiss", post(post_rescan_dismiss))
             .route("/api/rescan/status", get(get_rescan_status))
             .route("/api/puzzles", get(get_puzzles))
             .route("/api/puzzles/:id", get(get_puzzle))
@@ -705,6 +706,13 @@ async fn post_rescan_pause(State(server): State<Server>) -> Response {
     match request_pause(&server.inner.database) {
         Ok(()) => get_rescan_status(State(server)).await,
         Err(err) => json_error(StatusCode::CONFLICT, &err.to_string()),
+    }
+}
+
+async fn post_rescan_dismiss(State(server): State<Server>) -> Response {
+    match dismiss_rescan_error(&server.inner.database) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     }
 }
 
@@ -1139,6 +1147,8 @@ mod tests {
         let css = include_str!("../web/style.css");
         let js = include_str!("../web/app.js");
         assert!(js.contains("step-skill"));
+        assert!(js.contains("Engine fallback"));
+        assert!(js.contains("normalizePuzzleId"));
         assert!(!js.contains("eyebrow"));
         let rule = css.split(".step-skill").nth(1).expect("step title rule");
         assert!(rule.contains("#1c211e"));

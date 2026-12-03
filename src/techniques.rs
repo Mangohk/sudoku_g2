@@ -1307,21 +1307,11 @@ fn turbot_fish(board: &Board) -> Option<Move> {
             for right in (left + 1)..pairs.len() {
                 let (a, b) = pairs[left];
                 let (c, d) = pairs[right];
+                // Two strong links that share a cell put the far ends on the same colour:
+                // both true, or both false. A cell that sees both ends is not forced off
+                // the digit. Only a strong-weak-strong chain of four distinct cells is a turbot.
                 if a == c || a == d || b == c || b == d {
-                    let (shared, end_a, end_b) = if a == c || a == d {
-                        (a, b, if a == c { d } else { c })
-                    } else {
-                        (b, a, if b == c { d } else { c })
-                    };
-                    if skyscraper_shape(a, b, c, d) || kite_shape(a, b, c, d) {
-                        continue;
-                    }
-                    let targets =
-                        common_seen(board, digit, &[end_a, end_b], &[shared, end_a, end_b]);
-                    if targets.is_empty() {
-                        continue;
-                    }
-                    return Some(turbot_move(board, digit, &[end_a, shared, end_b], &targets));
+                    continue;
                 }
                 let bridges = [(a, c, b, d), (a, d, b, c), (b, c, a, d), (b, d, a, c)];
                 for (near_a, near_b, far_a, far_b) in bridges {
@@ -3451,6 +3441,29 @@ mod skill_tests {
         open(&mut board, 4, 0, &[1, 8]);
         let step = fires(&board, "two_string_kite");
         assert!(has_elim(&step, 4, 0, 1), "{:?}", step.eliminations);
+    }
+
+    #[test]
+    fn turbot_fish_does_not_delete_the_solution_when_strong_links_share_a_cell() {
+        // R7C6 is 2 in the sample solution. Two conjugate pairs share R1C1, so
+        // the far cells are the same colour. The old rule deleted 2 from R7C6.
+        let mut board = filled();
+        open(&mut board, 0, 0, &[2, 5]);
+        open(&mut board, 0, 5, &[2, 6]);
+        open(&mut board, 6, 0, &[2, 7]);
+        open(&mut board, 6, 5, &[2, 4]);
+        assert_eq!(board.value(cell_index(6, 5)), 0);
+        let found = find("turbot_fish", &board);
+        if let Some(found) = found {
+            assert!(
+                !found
+                    .eliminations
+                    .iter()
+                    .any(|&(cell, digit)| cell == cell_index(6, 5) && digit == 2),
+                "turbot removed 2 from R7C6: {:?}",
+                found.eliminations
+            );
+        }
     }
 
     #[test]
