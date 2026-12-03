@@ -90,7 +90,7 @@ fn stored_id(result: InsertResult) -> String {
 }
 
 fn sample_step() -> Step {
-    let mut candidates = vec![0u8; 81];
+    let mut candidates = vec![0u16; 81];
     candidates[0] = 1 << 4;
     Step {
         index: 0,
@@ -581,7 +581,7 @@ async fn hong_kong_dates_and_short_ids() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(technique["total"], 0);
-    assert_eq!(technique["technique_unavailable"], true);
+    assert_eq!(technique["technique_unavailable"], false);
 
     drop(server);
     cleanup(&path);
@@ -614,6 +614,43 @@ fn cli_help_legacy_generate_and_serve_bind_loopback() {
     let help_text = String::from_utf8(help.stdout).unwrap();
     assert!(help_text.contains("serve"), "{help_text}");
     assert!(help_text.contains("generate"), "{help_text}");
+    assert!(help_text.contains("rescan"), "{help_text}");
+
+    let rescan_help = Command::new(bin)
+        .args(["rescan", "--help"])
+        .output()
+        .unwrap();
+    assert!(rescan_help.status.success());
+    let rescan_text = String::from_utf8(rescan_help.stdout).unwrap();
+    for word in [
+        "start",
+        "pause",
+        "resume",
+        "status",
+        "updated",
+        "unfinished",
+    ] {
+        assert!(
+            rescan_text.to_lowercase().contains(word),
+            "rescan help missing {word}: {rescan_text}"
+        );
+    }
+    assert!(
+        rescan_text.contains("50,000") || rescan_text.contains("--all"),
+        "{rescan_text}"
+    );
+    let start_help = Command::new(bin)
+        .args(["rescan", "start", "--help"])
+        .output()
+        .unwrap();
+    let start_text = String::from_utf8(start_help.stdout).unwrap();
+    assert!(start_text.contains("--all"), "{start_text}");
+    assert!(
+        start_text.to_lowercase().contains("givens")
+            || start_text.contains("solution")
+            || rescan_text.contains("solution"),
+        "{start_text}"
+    );
 
     let serve_help = Command::new(bin)
         .args(["serve", "--help"])

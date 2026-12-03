@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{named_params, params, Connection};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -38,6 +38,7 @@ pub struct PuzzleRecord {
     pub trace_catalog_rev: Option<String>,
     pub skills_used: Option<String>,
     pub solvability: Option<String>,
+    pub hardest_technique: Option<String>,
 }
 
 /// Default SQLite path used by the CLI and the local web UI.
@@ -97,6 +98,7 @@ pub struct PuzzleSummary {
     pub created_at: String,
     pub skills_used: Option<String>,
     pub solvability: Option<String>,
+    pub hardest_technique: Option<String>,
     pub step_count: u64,
 }
 
@@ -147,6 +149,123 @@ impl Bank {
     }
 
     pub fn insert_puzzle(&mut self, puzzle: &Puzzle) -> Result<InsertResult, Error> {
+        let Some(ready) = self.prepare_intake(puzzle)? else {
+            let key = canonical_key(&puzzle.givens);
+            return Ok(InsertResult::Duplicate {
+                puzzle_id: puzzle_id(&key),
+                clue_count: puzzle.givens.clue_count(),
+            });
+        };
+        let created_at = utc_now();
+        self.conn.execute(
+            "INSERT INTO puzzles (
+                puzzle_id, givens, solution, canonical_key, clue_count, created_at,
+                trace_catalog_rev, skills_used, solvability, hardest_technique
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL)",
+            params![
+                ready.puzzle_id,
+                puzzle.givens.to_line(),
+                puzzle.solution.to_line(),
+                ready.key,
+                i64::from(ready.clue_count),
+                created_at,
+            ],
+        )?;
+        Ok(InsertResult::Stored {
+            puzzle_id: ready.puzzle_id,
+            clue_count: ready.clue_count,
+        })
+    }
+
+    /// Store a generated puzzle together with a replayable trace.
+    ///
+    /// A duplicate canonical form is skipped and its existing trace is left as it is.
+    pub fn insert_puzzle_with_trace(
+        &mut self,
+        puzzle: &Puzzle,
+        solved: &crate::solver::Solved,
+    ) -> Result<InsertResult, Error> {
+        let Some(ready) = self.prepare_intake(puzzle)? else {
+            let key = canonical_key(&puzzle.givens);
+            return Ok(InsertResult::Duplicate {
+                puzzle_id: puzzle_id(&key),
+                clue_count: puzzle.givens.clue_count(),
+            });
+        };
+        crate::solver::trace::check_replay(&puzzle.givens, &puzzle.solution, &solved.trace)?;
+        let created_at = utc_now();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO puzzles (
+                puzzle_id, givens, solution, canonical_key, clue_count, created_at,
+                trace_catalog_rev, skills_used, solvability, hardest_technique
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                ready.puzzle_id,
+                puzzle.givens.to_line(),
+                puzzle.solution.to_line(),
+                ready.key,
+                i64::from(ready.clue_count),
+                created_at,
+                solved.trace.catalog_rev,
+                solved.skills_used,
+                solved.solvability,
+                solved.hardest_technique,
+            ],
+        )?;
+        for step in &solved.trace.steps {
+            write_step(&tx, &ready.puzzle_id, step)?;
+        }
+        tx.commit()?;
+        Ok(InsertResult::Stored {
+            puzzle_id: ready.puzzle_id,
+            clue_count: ready.clue_count,
+        })
+    }
+
+    /// Replace the trace and derived filter fields. Givens and the solution stay put.
+    pub fn replace_trace(
+        &mut self,
+        puzzle_id: &str,
+        solved: &crate::solver::Solved,
+    ) -> Result<(), Error> {
+        let record = self
+            .get(puzzle_id)?
+            .ok_or_else(|| Error::InvalidStep(format!("unknown puzzle {puzzle_id}")))?;
+        let givens = crate::grid::Grid::parse(&record.givens)?;
+        let solution = crate::grid::Grid::parse(&record.solution)?;
+        crate::solver::trace::check_replay(&givens, &solution, &solved.trace)?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM steps WHERE puzzle_id = ?1", params![puzzle_id])?;
+        for step in &solved.trace.steps {
+            write_step(&tx, puzzle_id, step)?;
+        }
+        let changed = tx.execute(
+            "UPDATE puzzles
+             SET trace_catalog_rev = ?2, skills_used = ?3, solvability = ?4, hardest_technique = ?5
+             WHERE puzzle_id = ?1",
+            params![
+                puzzle_id,
+                solved.trace.catalog_rev,
+                solved.skills_used,
+                solved.solvability,
+                solved.hardest_technique,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(Error::InvalidStep(format!("unknown puzzle {puzzle_id}")));
+        }
+        tx.commit()?;
+        let after = self.get(puzzle_id)?.expect("puzzle remains");
+        if after.givens != record.givens || after.solution != record.solution {
+            return Err(Error::InvalidPuzzle(
+                "rescan changed the givens or the solution",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_intake(&self, puzzle: &Puzzle) -> Result<Option<ReadyPuzzle>, Error> {
         if !puzzle.solution.is_complete() {
             return Err(Error::InvalidPuzzle("solution is not a completed Sudoku"));
         }
@@ -156,17 +275,12 @@ impl Bank {
                 return Err(Error::InvalidPuzzle("givens disagree with the solution"));
             }
         }
-
         let key = canonical_key(&puzzle.givens);
-        let puzzle_id = puzzle_id(&key);
+        let id = puzzle_id(&key);
         let clue_count = puzzle.givens.clue_count();
         if self.canonical_exists(&key)? {
-            return Ok(InsertResult::Duplicate {
-                puzzle_id,
-                clue_count,
-            });
+            return Ok(None);
         }
-
         let solved = solve(&puzzle.givens, 2);
         if solved.found != 1 {
             return Err(Error::NotUnique {
@@ -176,34 +290,17 @@ impl Bank {
         if solved.grids[0] != puzzle.solution {
             return Err(Error::SolutionMismatch);
         }
-
-        let created_at = utc_now();
-        self.conn.execute(
-            "INSERT INTO puzzles (
-                puzzle_id, givens, solution, canonical_key, clue_count, created_at,
-                trace_catalog_rev, skills_used, solvability
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL)",
-            params![
-                puzzle_id,
-                puzzle.givens.to_line(),
-                puzzle.solution.to_line(),
-                key,
-                i64::from(clue_count),
-                created_at,
-            ],
-        )?;
-        Ok(InsertResult::Stored {
-            puzzle_id,
+        Ok(Some(ReadyPuzzle {
+            puzzle_id: id,
+            key,
             clue_count,
-        })
+        }))
     }
 
     /// List stored puzzles, newest first.
     ///
-    /// `hardest_technique` has no column yet. [`FieldFilter::Any`] and
-    /// [`FieldFilter::Unset`] match every row, and any other value matches
-    /// none. `skills_used` and `solvability` match the stored text, so a null
-    /// value is included only when the filter is [`FieldFilter::Any`] or
+    /// `hardest_technique`, `skills_used`, and `solvability` match the stored
+    /// text. A null value is included only for [`FieldFilter::Any`] or
     /// [`FieldFilter::Unset`].
     pub fn list_puzzles(&self, query: &PuzzleQuery) -> Result<PuzzlePage, Error> {
         if query.clue_min > query.clue_max || query.clue_max > 81 {
@@ -223,6 +320,8 @@ impl Bank {
         let solv_value = filter_value(&query.solvability);
         let solv_like = filter_like(&query.solvability);
         let hard_mode = filter_mode(&query.hardest_technique);
+        let hard_value = filter_value(&query.hardest_technique);
+        let hard_like = filter_like(&query.hardest_technique);
         let created_after = query.created_after.as_deref();
         let created_before = query.created_before.as_deref();
         let clue_min = i64::from(query.clue_min);
@@ -244,12 +343,15 @@ impl Bank {
                 ":solv_value": solv_value,
                 ":solv_like": solv_like,
                 ":hard_mode": hard_mode,
+                ":hard_value": hard_value,
+                ":hard_like": hard_like,
             },
             |row| row.get(0),
         )?;
 
         let mut stmt = self.conn.prepare(&format!(
             "SELECT puzzle_id, givens, clue_count, created_at, skills_used, solvability,
+                    hardest_technique,
                     (SELECT COUNT(*) FROM steps s WHERE s.puzzle_id = puzzles.puzzle_id) AS step_count
              FROM puzzles
              WHERE {PUZZLE_FILTER}
@@ -269,6 +371,8 @@ impl Bank {
                 ":solv_value": solv_value,
                 ":solv_like": solv_like,
                 ":hard_mode": hard_mode,
+                ":hard_value": hard_value,
+                ":hard_like": hard_like,
                 ":limit": limit_param,
                 ":offset": offset_param,
             },
@@ -280,7 +384,8 @@ impl Bank {
                     created_at: row.get(3)?,
                     skills_used: row.get(4)?,
                     solvability: row.get(5)?,
-                    step_count: row.get::<_, i64>(6)? as u64,
+                    hardest_technique: row.get(6)?,
+                    step_count: row.get::<_, i64>(7)? as u64,
                 })
             },
         )?;
@@ -303,7 +408,7 @@ impl Bank {
     pub fn get(&self, puzzle_id: &str) -> Result<Option<PuzzleRecord>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT puzzle_id, givens, solution, canonical_key, clue_count, created_at,
-                    trace_catalog_rev, skills_used, solvability
+                    trace_catalog_rev, skills_used, solvability, hardest_technique
              FROM puzzles WHERE puzzle_id = ?1",
         )?;
         let mut rows = stmt.query(params![puzzle_id])?;
@@ -320,6 +425,7 @@ impl Bank {
             trace_catalog_rev: row.get(6)?,
             skills_used: row.get(7)?,
             solvability: row.get(8)?,
+            hardest_technique: row.get(9)?,
         }))
     }
 
@@ -337,34 +443,7 @@ impl Bank {
         if exists == 0 {
             return Err(Error::InvalidStep(format!("unknown puzzle {puzzle_id}")));
         }
-        let facts = serde_json::to_string(&step.facts)?;
-        let pattern = serde_json::to_string(&step.pattern)?;
-        let placements = serde_json::to_string(&step.placements)?;
-        let eliminations = serde_json::to_string(&step.eliminations)?;
-        self.conn.execute(
-            "INSERT INTO steps (
-                puzzle_id, step_index, skill_id, template_id, facts_json, pattern_json,
-                placements_json, eliminations_json, reason_short, reason_detailed,
-                reason_observation, reason_deduction, reason_action, candidates_after
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                puzzle_id,
-                i64::from(step.index),
-                &step.skill_id,
-                &step.template_id,
-                facts,
-                pattern,
-                placements,
-                eliminations,
-                &step.reason.short,
-                &step.reason.detailed,
-                &step.reason.observation,
-                &step.reason.deduction,
-                &step.reason.action,
-                &step.candidates_after,
-            ],
-        )?;
-        Ok(())
+        write_step(&self.conn, puzzle_id, step)
     }
 
     pub fn steps(&self, puzzle_id: &str) -> Result<Vec<Step>, Error> {
@@ -428,7 +507,7 @@ impl Bank {
                     deduction,
                     action,
                 },
-                candidates_after,
+                candidates_after: unpack_candidates(&candidates_after)?,
             });
         }
         Ok(steps)
@@ -481,6 +560,10 @@ impl Bank {
         Ok(IdLookup::Many { total, hits })
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     fn canonical_exists(&self, key: &str) -> Result<bool, Error> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM puzzles WHERE canonical_key = ?1",
@@ -512,7 +595,8 @@ impl Bank {
                 solvability TEXT CHECK (
                     solvability IS NULL
                     OR solvability IN ('game', 'appendix', 'engine_only')
-                )
+                ),
+                hardest_technique TEXT
             );
 
             CREATE TABLE IF NOT EXISTS steps (
@@ -529,26 +613,197 @@ impl Bank {
                 reason_observation TEXT NOT NULL,
                 reason_deduction TEXT NOT NULL,
                 reason_action TEXT NOT NULL,
-                candidates_after BLOB NOT NULL CHECK (length(candidates_after) = 81),
+                candidates_after BLOB NOT NULL CHECK (length(candidates_after) = 162),
                 PRIMARY KEY (puzzle_id, step_index)
             );
 
             CREATE INDEX IF NOT EXISTS idx_puzzles_created_at ON puzzles(created_at);
             CREATE INDEX IF NOT EXISTS idx_puzzles_clue_count ON puzzles(clue_count);
             CREATE INDEX IF NOT EXISTS idx_puzzles_solvability ON puzzles(solvability);
+            CREATE INDEX IF NOT EXISTS idx_puzzles_hardest ON puzzles(hardest_technique);
+
+            CREATE TABLE IF NOT EXISTS rescan_runs (
+                run_id INTEGER PRIMARY KEY CHECK (run_id = 1),
+                status TEXT NOT NULL,
+                pause_requested INTEGER NOT NULL DEFAULT 0,
+                catalog_stamp TEXT NOT NULL,
+                target TEXT NOT NULL,
+                force INTEGER NOT NULL DEFAULT 0,
+                cursor_rowid INTEGER NOT NULL DEFAULT 0,
+                updated INTEGER NOT NULL DEFAULT 0,
+                unfinished INTEGER NOT NULL DEFAULT 0,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                errors INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_error_puzzle_id TEXT,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
         self.conn.execute(
             "INSERT INTO schema_meta (key, value) VALUES ('version', '1')
-             ON CONFLICT(key) DO NOTHING",
+             ON CONFLICT(key) DO UPDATE SET value = '2'",
             [],
+        )?;
+        self.migrate_candidate_bytes()?;
+        self.ensure_hardest_column()?;
+        self.ensure_rescan_error_puzzle()?;
+        Ok(())
+    }
+
+    fn ensure_rescan_error_puzzle(&self) -> Result<(), Error> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(rescan_runs)")?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !names.is_empty() && !names.iter().any(|name| name == "last_error_puzzle_id") {
+            self.conn.execute(
+                "ALTER TABLE rescan_runs ADD COLUMN last_error_puzzle_id TEXT",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_hardest_column(&self) -> Result<(), Error> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(puzzles)")?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !names.iter().any(|name| name == "hardest_technique") {
+            self.conn
+                .execute("ALTER TABLE puzzles ADD COLUMN hardest_technique TEXT", [])?;
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_puzzles_hardest ON puzzles(hardest_technique)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Phase 1 stored 81 candidate bytes, which cannot hold digit 9 (bit 8).
+    /// Expand each stored byte into a little-endian u16 so a snapshot has 162 bytes.
+    fn migrate_candidate_bytes(&self) -> Result<(), Error> {
+        let sql: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(sql) = sql else {
+            return Ok(());
+        };
+        if !sql.contains("length(candidates_after) = 81") {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "
+            CREATE TABLE steps_v2 (
+                puzzle_id TEXT NOT NULL REFERENCES puzzles(puzzle_id) ON DELETE CASCADE,
+                step_index INTEGER NOT NULL CHECK (step_index >= 0),
+                skill_id TEXT NOT NULL,
+                template_id TEXT,
+                facts_json TEXT NOT NULL,
+                pattern_json TEXT NOT NULL,
+                placements_json TEXT NOT NULL,
+                eliminations_json TEXT NOT NULL,
+                reason_short TEXT NOT NULL,
+                reason_detailed TEXT NOT NULL,
+                reason_observation TEXT NOT NULL,
+                reason_deduction TEXT NOT NULL,
+                reason_action TEXT NOT NULL,
+                candidates_after BLOB NOT NULL CHECK (length(candidates_after) = 162),
+                PRIMARY KEY (puzzle_id, step_index)
+            );
+            ",
+        )?;
+        let mut select = self.conn.prepare(
+            "SELECT puzzle_id, step_index, skill_id, template_id, facts_json, pattern_json,
+                    placements_json, eliminations_json, reason_short, reason_detailed,
+                    reason_observation, reason_deduction, reason_action, candidates_after
+             FROM steps",
+        )?;
+        let rows = select.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Vec<u8>>(13)?,
+            ))
+        })?;
+        let mut pending = Vec::new();
+        for row in rows {
+            pending.push(row?);
+        }
+        drop(select);
+        for (
+            puzzle_id,
+            step_index,
+            skill_id,
+            template_id,
+            facts,
+            pattern,
+            placements,
+            eliminations,
+            short,
+            detailed,
+            observation,
+            deduction,
+            action,
+            candidates,
+        ) in pending
+        {
+            let packed = if candidates.len() == 162 {
+                candidates
+            } else {
+                pack_candidates(&unpack_candidates(&candidates)?)
+            };
+            self.conn.execute(
+                "INSERT INTO steps_v2 (
+                    puzzle_id, step_index, skill_id, template_id, facts_json, pattern_json,
+                    placements_json, eliminations_json, reason_short, reason_detailed,
+                    reason_observation, reason_deduction, reason_action, candidates_after
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    puzzle_id,
+                    step_index,
+                    skill_id,
+                    template_id,
+                    facts,
+                    pattern,
+                    placements,
+                    eliminations,
+                    short,
+                    detailed,
+                    observation,
+                    deduction,
+                    action,
+                    packed,
+                ],
+            )?;
+        }
+        self.conn.execute_batch(
+            "
+            DROP TABLE steps;
+            ALTER TABLE steps_v2 RENAME TO steps;
+            ",
         )?;
         Ok(())
     }
 }
 
-/// `hardest_technique` is not a column. Unset and any stay true for every row.
-/// A requested technique matches nothing until a later phase stores one.
 const PUZZLE_FILTER: &str = "
 clue_count >= :clue_min AND clue_count <= :clue_max
 AND (:created_after IS NULL OR created_at >= :created_after)
@@ -567,7 +822,9 @@ AND (
 )
 AND (
     :hard_mode = 'any'
-    OR :hard_mode = 'unset'
+    OR (:hard_mode = 'unset' AND hardest_technique IS NULL)
+    OR (:hard_mode = 'equals' AND hardest_technique = :hard_value)
+    OR (:hard_mode = 'contains' AND hardest_technique LIKE :hard_like ESCAPE '\\')
 )
 ";
 
@@ -608,27 +865,69 @@ fn like_contains(value: &str) -> String {
     pattern
 }
 
+struct ReadyPuzzle {
+    puzzle_id: String,
+    key: String,
+    clue_count: u8,
+}
+
 fn validate_step(step: &Step) -> Result<(), Error> {
-    if step.skill_id.trim().is_empty() {
-        return Err(Error::InvalidStep("skill_id is empty".into()));
+    crate::trace::validate_step(step)
+}
+
+fn write_step(conn: &Connection, puzzle_id: &str, step: &Step) -> Result<(), Error> {
+    validate_step(step)?;
+    let facts = serde_json::to_string(&step.facts)?;
+    let pattern = serde_json::to_string(&step.pattern)?;
+    let placements = serde_json::to_string(&step.placements)?;
+    let eliminations = serde_json::to_string(&step.eliminations)?;
+    conn.execute(
+        "INSERT INTO steps (
+            puzzle_id, step_index, skill_id, template_id, facts_json, pattern_json,
+            placements_json, eliminations_json, reason_short, reason_detailed,
+            reason_observation, reason_deduction, reason_action, candidates_after
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            puzzle_id,
+            i64::from(step.index),
+            &step.skill_id,
+            &step.template_id,
+            facts,
+            pattern,
+            placements,
+            eliminations,
+            &step.reason.short,
+            &step.reason.detailed,
+            &step.reason.observation,
+            &step.reason.deduction,
+            &step.reason.action,
+            pack_candidates(&step.candidates_after),
+        ],
+    )?;
+    Ok(())
+}
+
+fn pack_candidates(values: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    if step.candidates_after.len() != 81 {
+    bytes
+}
+
+fn unpack_candidates(bytes: &[u8]) -> Result<Vec<u16>, Error> {
+    if bytes.len() == 81 {
+        return Ok(bytes.iter().map(|byte| u16::from(*byte)).collect());
+    }
+    if bytes.len() != 162 {
         return Err(Error::InvalidStep(
-            "candidates_after must be 81 bytes".into(),
+            "candidates_after must be 81 cells".into(),
         ));
     }
-    for (name, text) in [
-        ("short", step.reason.short.as_str()),
-        ("detailed", step.reason.detailed.as_str()),
-        ("observation", step.reason.observation.as_str()),
-        ("deduction", step.reason.deduction.as_str()),
-        ("action", step.reason.action.as_str()),
-    ] {
-        if text.trim().is_empty() {
-            return Err(Error::InvalidStep(format!("reason.{name} is empty")));
-        }
-    }
-    Ok(())
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect())
 }
 
 fn puzzle_id(canonical: &str) -> String {
@@ -770,6 +1069,7 @@ mod tests {
                 "trace_catalog_rev",
                 "skills_used",
                 "solvability",
+                "hardest_technique",
             ]
         );
         for banned in ["score", "difficulty", "hardest", "band", "technique"] {
@@ -837,7 +1137,7 @@ mod tests {
             panic!("expected insert");
         };
 
-        let mut candidates = vec![0u8; 81];
+        let mut candidates = vec![0u16; 81];
         candidates[0] = 1 << 4;
         let step = Step {
             index: 0,

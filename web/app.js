@@ -15,6 +15,8 @@ const state = {
   showNotes: true,
   announcedState: null,
   announcedStored: null,
+  rescanUpdated: 0,
+  fetchError: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -66,9 +68,26 @@ async function api(path, options) {
 }
 
 function setNotice(message, isError) {
+  state.fetchError = false;
   const notice = $("notice");
   notice.textContent = message || "";
   notice.classList.toggle("error", Boolean(isError) && Boolean(message));
+}
+
+function noteFetchProblem() {
+  if (state.status) return;
+  state.fetchError = true;
+  const notice = $("notice");
+  notice.textContent = "The page could not reach the local server. It will retry.";
+  notice.classList.add("error");
+}
+
+function clearFetchProblem() {
+  if (!state.fetchError) return;
+  state.fetchError = false;
+  const notice = $("notice");
+  notice.textContent = "";
+  notice.classList.remove("error");
 }
 
 function formatSolvability(value) {
@@ -77,6 +96,64 @@ function formatSolvability(value) {
   if (value === "appendix") return "Needs an extra method";
   if (value === "engine_only") return "Computer solver only";
   return formatStored(value);
+}
+
+const SKILL_NAMES = {
+  full_house: "Full House",
+  naked_single: "Naked Single",
+  hidden_single: "Hidden Single",
+  pointing: "Pointing",
+  claiming: "Claiming",
+  naked_pair: "Naked Pair",
+  hidden_pair: "Hidden Pair",
+  naked_triple: "Naked Triple",
+  hidden_triple: "Hidden Triple",
+  xy_wing: "XY\u2011Wing",
+  xyz_wing: "XYZ\u2011Wing",
+  naked_quad: "Naked Quad",
+  hidden_quad: "Hidden Quad",
+  x_wing: "X\u2011Wing",
+  w_wing: "W\u2011Wing",
+  skyscraper: "Skyscraper",
+  two_string_kite: "2\u2011String Kite",
+  turbot_fish: "Turbot Fish",
+  empty_rectangle: "Empty Rectangle",
+  wxyz_wing: "WXYZ\u2011Wing",
+  finned_x_wing: "Finned X\u2011Wing",
+  swordfish: "Swordfish",
+  remote_pairs: "Remote Pairs",
+  unique_rectangle: "Unique Rectangle",
+  finned_swordfish: "Finned Swordfish",
+  jellyfish: "Jellyfish",
+  hidden_avoidable_rectangle: "Hidden Rectangle",
+  bug_plus_one: "BUG+1",
+  simple_colors: "Simple Colours",
+  multi_colors: "Multi-Colours",
+  x_chain: "X-Chain",
+  xy_chain: "XY-Chain",
+  dlx_csp: "Dancing links (engine)",
+};
+
+function skillKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function skillName(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  const key = skillKey(value);
+  return SKILL_NAMES[key] || String(value).trim();
+}
+
+function formatSkillList(value) {
+  const text = formatStored(value);
+  if (text === "Not stored") return text;
+  return text
+    .split(",")
+    .map((part) => skillName(part))
+    .join(", ");
 }
 
 function formatStored(value) {
@@ -174,7 +251,7 @@ function filtersAreDefault() {
     !$("created-after").value &&
     !$("created-before").value &&
     $("skills-mode").value === "any" &&
-    $("solvability").value === "any" &&
+    solvabilityValue() === "any" &&
     $("technique-mode").value === "any"
   );
 }
@@ -190,7 +267,7 @@ function filterParams() {
   if (skillsMode === "contains" && $("skills-value").value.trim()) {
     params.set("skills_used", $("skills-value").value.trim());
   }
-  const solvability = $("solvability").value;
+  const solvability = solvabilityValue();
   if (solvability !== "any") params.set("solvability", solvability);
   const techniqueMode = $("technique-mode").value;
   if (techniqueMode === "unset") params.set("hardest_technique", "unset");
@@ -200,6 +277,35 @@ function filterParams() {
   params.set("limit", String(state.limit));
   params.set("offset", String(state.offset));
   return params;
+}
+
+function shownDeduction(step) {
+  const reason = (step && step.reason) || {};
+  const facts = step && step.facts;
+  const fish = step && ["x_wing", "swordfish", "jellyfish", "finned_x_wing", "finned_swordfish"].includes(step.skill_id);
+  if (!fish || !facts || !Array.isArray(facts.base_lines) || !Array.isArray(facts.cover_lines)) {
+    return reason.deduction || "";
+  }
+  const digit = facts.digit;
+  const baseLines = facts.base_lines.join(", ");
+  const coverLines = facts.cover_lines.join(", ");
+  if (facts.base === "rows") {
+    return `The only cells still open for ${digit} in columns ${coverLines} are in rows ${baseLines}, so ${digit} cannot go in the other cells of those columns.`;
+  }
+  if (facts.base === "columns") {
+    return `The only cells still open for ${digit} in rows ${coverLines} are in columns ${baseLines}, so ${digit} cannot go in the other cells of those rows.`;
+  }
+  return reason.deduction || "";
+}
+
+function solvabilityValue() {
+  const picked = document.querySelector('input[name="how-solved"]:checked');
+  return picked ? picked.value : "any";
+}
+
+function setSolvability(value) {
+  const input = document.querySelector(`input[name="how-solved"][value="${value}"]`);
+  if (input) input.checked = true;
 }
 
 function syncFilterInputs() {
@@ -313,9 +419,9 @@ function renderList() {
         ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
         : "No steps";
     text.append(el("p", null, [`${puzzle.clue_count} clues · ${formatTime(puzzle.created_at)}`]));
-    text.append(el("p", null, [`Skills: ${formatStored(puzzle.skills_used)}`]));
+    text.append(el("p", null, [`Skills: ${formatSkillList(puzzle.skills_used)}`]));
     text.append(el("p", null, [`How solved: ${formatSolvability(puzzle.solvability)}`]));
-    text.append(el("p", null, [`Technique: ${formatStored(puzzle.hardest_technique)} · ${steps}`]));
+    text.append(el("p", null, [`Technique: ${skillName(puzzle.hardest_technique)} · ${steps}`]));
     card.append(text);
     card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
     list.append(card);
@@ -342,6 +448,18 @@ function renderPager() {
   pager.append(prev, next);
 }
 
+function normalizePuzzleId(raw) {
+  let text = String(raw || "").trim();
+  const hashAt = text.indexOf("#");
+  if (/^https?:/i.test(text) && hashAt !== -1) text = text.slice(hashAt);
+  let previous = "";
+  while (text !== previous) {
+    previous = text;
+    text = text.replace(/^#\/p\//i, "").replace(/^\/p\//i, "").replace(/^#/, "").trim();
+  }
+  return text;
+}
+
 function hashPuzzleToken() {
   const match = location.hash.match(/^#\/p\/([^/?#]+)$/);
   return match ? decodeURIComponent(match[1]).trim() : null;
@@ -363,9 +481,17 @@ function hashProblem() {
 }
 
 function openPuzzle(id) {
-  const next = `#/p/${id}`;
+  const normalized = normalizePuzzleId(id);
+  if (!/^[0-9a-fA-F]{4,64}$/.test(normalized)) {
+    $("open-id").value = normalized;
+    showLookupProblem("That is not a puzzle id. Use the short id on a puzzle card, or the full id.");
+    return;
+  }
+  const clean = normalized.toLowerCase();
+  $("open-id").value = clean;
+  const next = `#/p/${clean}`;
   if (location.hash !== next) location.hash = next;
-  else loadDetail(id);
+  else loadDetail(clean);
 }
 
 function showLookupProblem(message, matches) {
@@ -446,6 +572,13 @@ function renderDetail() {
       `${detail.puzzle_id.slice(0, 12)} · ${detail.clue_count} clues · ${formatTime(detail.created_at)}`,
     ]),
   );
+  if (detail.solvability === "engine_only") {
+    detailBody.append(
+      el("p", { class: "engine-banner" }, [
+        "The 32 game skills did not finish this puzzle. Steps marked Engine fallback were supplied by dancing links. They are not a human technique.",
+      ]),
+    );
+  }
   const boards = el("div", { class: "boards" });
   boards.append(figure("Givens", drawBoard(given, { label: "Givens", given })));
   boards.append(
@@ -475,10 +608,10 @@ function renderDetail() {
   const meta = el("dl", { class: "meta" });
   meta.append(metaRow("Clues", String(detail.clue_count)));
   meta.append(metaRow("Created", formatTime(detail.created_at)));
-  meta.append(metaRow("How solved", formatSolvability(detail.solvability)));
-  meta.append(metaRow("Skills", formatStored(detail.skills_used)));
-  meta.append(metaRow("Technique", formatStored(detail.hardest_technique)));
-  meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
+  meta.append(metaRow("How solved", formatSolvability(detail.solvability), "prose"));
+  meta.append(metaRow("Skills", formatSkillList(detail.skills_used), "prose"));
+  meta.append(metaRow("Technique", skillName(detail.hardest_technique), "prose"));
+  meta.append(metaRow("Catalog", formatCatalog(detail.trace_catalog_rev), "prose"));
   meta.append(metaRow("Steps", String((detail.steps || []).length)));
   meta.append(metaRow("Id", detail.puzzle_id));
   const facts = el("details", null, [el("summary", null, ["Stored details"])]);
@@ -493,9 +626,19 @@ function renderDetail() {
   }
 }
 
-function metaRow(term, value) {
+function formatCatalog(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  const text = String(value).trim();
+  const splitAt = text.indexOf(";");
+  const revision = splitAt === -1 ? "" : text.slice(0, splitAt);
+  const ids = splitAt === -1 ? text : text.slice(splitAt + 1);
+  const names = formatSkillList(ids);
+  return revision ? `${names} (${revision})` : names;
+}
+
+function metaRow(term, value, kind) {
   const fragment = document.createDocumentFragment();
-  fragment.append(el("dt", null, [term]), el("dd", { class: "mono" }, [value]));
+  fragment.append(el("dt", null, [term]), el("dd", { class: kind === "prose" ? "prose" : "mono" }, [value]));
   return fragment;
 }
 
@@ -580,10 +723,21 @@ function renderReplay(detail, given) {
   );
   wrap.append(renderReason(model.step));
   const items = el("ol", { class: "step-list" });
+  let engineHeading = false;
   detail.steps.forEach((step, index) => {
+    const engine = step.skill_id === "dlx_csp";
+    if (engine && !engineHeading) {
+      engineHeading = true;
+      items.append(
+        el("li", { class: "engine-heading" }, [
+          "Engine fallback, not a human technique",
+        ]),
+      );
+    }
     const button = el("button", { type: "button" }, [
-      `${index + 1}. ${step.skill_id || "step"} — ${clip(step.reason && step.reason.short, 80)}`,
+      `${index + 1}. ${skillName(step.skill_id)} — ${clip(step.reason && step.reason.short, 80)}`,
     ]);
+    if (engine) button.classList.add("engine");
     if (index === cursor) button.classList.add("selected");
     button.addEventListener("click", () => {
       state.stepCursor = index;
@@ -611,9 +765,16 @@ function moveStep(delta) {
 
 function renderReason(step) {
   const reason = (step && step.reason) || {};
-  const box = el("article", { class: "reason" });
-  const skill = [step && step.skill_id, step && step.template_id].filter(Boolean).join(" · ");
-  if (skill) box.append(el("p", { class: "step-skill" }, [skill]));
+  const engine = step && step.skill_id === "dlx_csp";
+  const box = el("article", { class: engine ? "reason engine" : "reason" });
+  if (engine) {
+    box.append(el("p", { class: "engine-badge" }, ["Engine fallback"]));
+    box.append(
+      el("p", { class: "engine-note" }, ["Not a human technique. Dancing links supplied this step."]),
+    );
+  }
+  const skill = skillName(step && step.skill_id);
+  if (skill && skill !== "Not stored") box.append(el("p", { class: "step-skill" }, [skill]));
   if (reason.short) box.append(el("h3", null, [reason.short]));
   let any = Boolean(reason.short);
   for (const [label, key] of [
@@ -622,11 +783,12 @@ function renderReason(step) {
     ["Action", "action"],
     ["Detail", "detailed"],
   ]) {
-    if (reason[key]) {
+    const text = key === "deduction" ? shownDeduction(step) : reason[key];
+    if (text) {
       any = true;
       const paragraph = el("p", null, []);
       paragraph.append(el("span", { class: "label" }, [label]));
-      paragraph.append(document.createTextNode(reason[key]));
+      paragraph.append(document.createTextNode(text));
       box.append(paragraph);
     }
   }
@@ -698,12 +860,58 @@ function resetFilters() {
   $("created-before").value = "";
   $("skills-mode").value = "any";
   $("skills-value").value = "";
-  $("solvability").value = "any";
+  setSolvability("any");
   $("technique-mode").value = "any";
   $("technique-value").value = "";
   syncFilterInputs();
   state.offset = 0;
   refreshList().catch((error) => setNotice(error.message, true));
+}
+
+function renderRescan(status) {
+  const pill = $("rescan-pill");
+  const running = status && status.status === "running";
+  const paused = status && status.status === "paused";
+  pill.textContent = running ? "Running" : paused ? "Paused" : "Stopped";
+  pill.className = running ? "pill running" : paused ? "pill stopping" : "pill stopped";
+  $("rescan-updated").textContent = status ? String(status.updated) : "0";
+  $("rescan-unfinished").textContent = status ? String(status.unfinished) : "0";
+  $("rescan-skipped").textContent = status ? String(status.skipped) : "0";
+  $("rescan-errors").textContent = status ? String(status.errors) : "0";
+  $("rescan-start").disabled = running;
+  $("rescan-pause").disabled = !running;
+  $("rescan-resume").disabled = !paused;
+  const error = $("rescan-error");
+  const message = status && status.last_error;
+  if (message) {
+    error.hidden = false;
+    $("rescan-error-label").textContent = running ? "This run" : "Previous run";
+    $("rescan-error-text").textContent = message;
+    const open = $("rescan-error-open");
+    const puzzleId = status.last_error_puzzle_id;
+    open.hidden = !puzzleId;
+    open.onclick = () => {
+      if (puzzleId) openPuzzle(puzzleId);
+    };
+  } else {
+    error.hidden = true;
+    $("rescan-error-text").textContent = "";
+  }
+}
+
+async function refreshRescan() {
+  const status = await api("/api/rescan/status");
+  renderRescan(status);
+  return status;
+}
+
+async function postRescan(path, body) {
+  const status = await api(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : "",
+  });
+  renderRescan(status);
 }
 
 async function poll() {
@@ -713,11 +921,24 @@ async function poll() {
     const previousBank = state.status ? state.status.bank_count : null;
     const previousStored = state.status ? state.status.stored : null;
     await refreshStatus();
-    if (state.status.bank_count !== previousBank || state.status.stored !== previousStored) {
+    clearFetchProblem();
+    const before = state.rescanUpdated;
+    const openId = state.selectedId;
+    const rescan = await refreshRescan();
+    state.rescanUpdated = rescan ? rescan.updated : 0;
+    const rescanMoved = state.rescanUpdated !== before;
+    if (
+      state.status.bank_count !== previousBank ||
+      state.status.stored !== previousStored ||
+      rescanMoved
+    ) {
       await refreshList();
     }
+    if (rescanMoved && openId && /^[0-9a-f]{4,64}$/.test(openId) && state.selectedId === openId) {
+      await loadDetail(openId);
+    }
   } catch (error) {
-    setNotice(error.message, true);
+    noteFetchProblem();
   } finally {
     pollBusy = false;
   }
@@ -726,6 +947,32 @@ async function poll() {
 function bindEvents() {
   startButton.addEventListener("click", () => startGeneration());
   stopButton.addEventListener("click", () => stopGeneration());
+  $("rescan-start").addEventListener("click", () => {
+    postRescan("/api/rescan/start", { all: $("rescan-all").checked }).catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error-label").textContent = "Could not start";
+      $("rescan-error-text").textContent = error.message;
+    });
+  });
+  $("rescan-pause").addEventListener("click", () => {
+    postRescan("/api/rescan/pause").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error-label").textContent = "Could not pause";
+      $("rescan-error-text").textContent = error.message;
+    });
+  });
+  $("rescan-resume").addEventListener("click", () => {
+    postRescan("/api/rescan/resume").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error-text").textContent = error.message;
+    });
+  });
+  $("rescan-error-dismiss").addEventListener("click", () => {
+    postRescan("/api/rescan/dismiss").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error-text").textContent = error.message;
+    });
+  });
   minimalInput.addEventListener("change", () => renderStatus());
   $("filters").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -781,6 +1028,16 @@ function datesLookValid() {
 }
 
 function followHash() {
+  if (location.hash.startsWith("#/p/")) {
+    const cleaned = normalizePuzzleId(location.hash);
+    if (/^[0-9a-fA-F]{4,64}$/.test(cleaned)) {
+      const next = `#/p/${cleaned.toLowerCase()}`;
+      if (location.hash !== next) {
+        location.hash = next;
+        return;
+      }
+    }
+  }
   const problem = hashProblem();
   if (problem) {
     showLookupProblem(problem);
@@ -788,16 +1045,17 @@ function followHash() {
   }
   const id = puzzleIdFromHash();
   if (id) loadDetail(id);
-  else clearDetail();
+  else if (location.hash.startsWith("#/p/")) {
+    showLookupProblem("That is not a puzzle id. Use the short id on a puzzle card, or the full id.");
+  } else clearDetail();
 }
 
 async function boot() {
   bindEvents();
   syncFilterInputs();
-  await refreshStatus();
-  await refreshList();
   followHash();
+  await poll();
   setInterval(poll, 1000);
 }
 
-boot().catch((error) => setNotice(error.message, true));
+boot().catch(() => noteFetchProblem());

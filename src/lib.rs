@@ -3,17 +3,20 @@
 //! The generator fills a 9×9 grid, digs clues while DLX proves there is still
 //! one solution, and stores the puzzle through SQLite intake. Intake keeps the
 //! original grid and rejects any later puzzle with the same min-lex
-//! automorphism key. `serve` exposes that bank on a loopback web UI. Skill
-//! solving is still a later phase. This crate does not classify puzzles by
-//! skill, band, or score.
+//! automorphism key. `serve` exposes that bank on a loopback web UI. The 32
+//! game skills record a replayable trace. This crate does not write a
+//! difficulty score.
 
 mod bank;
+mod board;
 mod catalog;
 mod exact_cover;
 mod generate;
 mod grid;
+mod rescan;
 mod solver;
 mod symmetry;
+mod techniques;
 mod trace;
 pub mod web;
 
@@ -24,10 +27,15 @@ pub use bank::{
 pub use catalog::{Technique, TechniqueFamily, APPENDIX, GAME};
 pub use exact_cover::{solve, SolveResult};
 pub use generate::{
-    generate_into, generate_one, random_seed, BatchReport, GenerateOptions, Puzzle, DEFAULT_CLUES,
+    generate_into, generate_into_with, generate_one, random_seed, store_puzzle, BatchReport,
+    GenerateOptions, Puzzle, DEFAULT_CLUES,
 };
 pub use grid::Grid;
-pub use solver::SolveWithTrace;
+pub use rescan::{
+    request_pause, rescan_status, resume_rescan, start_rescan, RescanControl, RescanRequest,
+    RescanStatus, RescanTarget,
+};
+pub use solver::{EnabledSet, SkillSolver, SolveWithTrace, Solved};
 pub use symmetry::{
     canonical_key, mirror_horizontal, mirror_vertical, relabel, rotate180, rotate270, rotate90,
     swap_bands, swap_cols_in_stack, swap_rows_in_band, swap_stacks, transpose,

@@ -5,7 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sudoku Generator 2</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=20261203c">
+  <script>
+    (function () {
+      var hash = location.hash || "";
+      if (hash.indexOf("#/p/") !== 0) return;
+      var text = hash;
+      for (var i = 0; i < 6; i += 1) {
+        var next = text.replace(/^(?:#\/p\/|\/p\/|#)+/i, "");
+        if (next === text) break;
+        text = next;
+      }
+      if (/^[0-9a-fA-F]{4,64}$/.test(text)) {
+        var clean = "#/p/" + text.toLowerCase();
+        if (location.hash !== clean) location.replace(clean);
+      }
+    })();
+  </script>
 </head>
 <body>
   <a class="skip" href="#control">Skip to controls</a>
@@ -55,6 +71,38 @@
       <p id="notice" role="status"></p>
     </section>
 
+    <section id="rescan" class="card-block">
+      <div class="control-head">
+        <h2>Rescan</h2>
+        <p id="rescan-pill" class="pill stopped">Stopped</p>
+      </div>
+      <p id="rescan-activity">Add solving steps to puzzles already in the bank. Givens and the stored solution stay as they are.</p>
+      <div class="actions">
+        <label class="check" for="rescan-all">
+          <input id="rescan-all" type="checkbox">
+          Whole bank
+        </label>
+        <button type="button" id="rescan-start" class="primary">Start</button>
+        <button type="button" id="rescan-pause" class="danger" disabled>Pause</button>
+        <button type="button" id="rescan-resume" disabled>Resume</button>
+      </div>
+      <dl class="stats">
+        <div><dt>Updated</dt><dd id="rescan-updated">0</dd></div>
+        <div><dt>Unfinished</dt><dd id="rescan-unfinished">0</dd></div>
+        <div><dt>Skipped</dt><dd id="rescan-skipped">0</dd></div>
+        <div><dt>Errors</dt><dd id="rescan-errors">0</dd></div>
+      </dl>
+      <p class="hint">Start covers puzzles with no steps, and puzzles the game skills did not finish. Whole bank solves every row again. Pause keeps the place so Resume can continue.</p>
+      <div id="rescan-error" class="rescan-error" hidden>
+        <p id="rescan-error-label"></p>
+        <p id="rescan-error-text"></p>
+        <p class="rescan-error-actions">
+          <button type="button" id="rescan-error-open">Open puzzle</button>
+          <button type="button" id="rescan-error-dismiss">Dismiss</button>
+        </p>
+      </div>
+    </section>
+
     <section id="filters-section" class="card-block" aria-labelledby="filter-heading">
       <h2 id="filter-heading">Filters</h2>
       <form id="filters">
@@ -80,17 +128,16 @@
         <label for="skills-value">Skill name
           <input id="skills-value" type="text" placeholder="naked single" disabled>
         </label>
-        <label for="solvability">How it can be solved
-          <select id="solvability" title="Saved only after a human-style solve. Not a difficulty score.">
-            <option value="any">Any</option>
-            <option value="unset">Not stored</option>
-            <option value="game">Usual game skills</option>
-            <option value="appendix">Needs an extra method</option>
-            <option value="engine_only">Computer solver only</option>
-          </select>
-        </label>
+        <fieldset class="how-solved">
+          <legend>How it can be solved</legend>
+          <label><input type="radio" name="how-solved" value="any" checked> Any</label>
+          <label><input type="radio" name="how-solved" value="unset"> Not stored</label>
+          <label><input type="radio" name="how-solved" value="game"> Usual game skills</label>
+          <label><input type="radio" name="how-solved" value="appendix"> Needs an extra method</label>
+          <label><input type="radio" name="how-solved" value="engine_only"> Computer solver only</label>
+        </fieldset>
         <label for="technique-mode">Hardest technique
-          <select id="technique-mode" title="Not saved on any puzzle yet">
+          <select id="technique-mode" title="Latest human skill in the stored trace">
             <option value="any">Any</option>
             <option value="unset">Not stored</option>
             <option value="contains">Name contains</option>
@@ -105,7 +152,7 @@
           <button type="button" id="refresh">Refresh</button>
         </div>
       </form>
-      <p id="filter-hint" class="hint">Dates are inclusive Hong Kong days, written YYYY-MM-DD. Skills and how a puzzle can be solved match notes that have been saved; choose Not stored for puzzles without that note. Hardest technique is not saved on any puzzle yet, so naming one matches nothing.</p>
+      <p id="filter-hint" class="hint">Dates are inclusive Hong Kong days, written YYYY-MM-DD. Skills, solvability, and hardest technique match notes saved on the puzzle. Choose Not stored for puzzles that do not have that note yet.</p>
     </section>
 
       <section id="list-pane" class="card-block" aria-labelledby="list-heading">
@@ -132,7 +179,7 @@
         <div id="detail-body" hidden></div>
     </section>
   </main>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261203c"></script>
   <noscript>This page needs JavaScript to talk to the local API.</noscript>
 </body>
 </html>

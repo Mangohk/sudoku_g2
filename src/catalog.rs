@@ -33,6 +33,9 @@ const fn appendix(id: &'static str, name: &'static str) -> Technique {
     }
 }
 
+/// Revision recorded on every trace from this catalog.
+pub const CATALOG_REV: &str = "game32-2026-11-14";
+
 /// The 32 playable skills, in the order the solver will try them.
 pub const GAME: &[Technique] = &[
     game("full_house", "Full House"),

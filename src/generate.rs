@@ -13,6 +13,7 @@ use rand::Rng;
 use crate::bank::{Bank, InsertResult};
 use crate::exact_cover::{solve, solve_random};
 use crate::grid::Grid;
+use crate::solver::SkillSolver;
 use crate::Error;
 
 /// A stored candidate: the clue grid and the unique completed answer.
@@ -85,9 +86,39 @@ pub fn generate_into(
     let mut results = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let puzzle = generate_one(rng, options)?;
-        results.push(bank.insert_puzzle(&puzzle)?);
+        results.push(store_puzzle(bank, &puzzle)?);
     }
     Ok(BatchReport { results })
+}
+
+/// Like [`generate_into`], using one enabled skill set for every puzzle.
+pub fn generate_into_with(
+    bank: &mut Bank,
+    rng: &mut impl Rng,
+    count: u32,
+    options: &GenerateOptions,
+    solver: &SkillSolver,
+) -> Result<BatchReport, Error> {
+    let mut results = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let puzzle = generate_one(rng, options)?;
+        results.push(store_puzzle_with(bank, &puzzle, solver)?);
+    }
+    Ok(BatchReport { results })
+}
+
+/// Solve with the 32 game skills and store the puzzle plus its trace.
+pub fn store_puzzle(bank: &mut Bank, puzzle: &Puzzle) -> Result<InsertResult, Error> {
+    store_puzzle_with(bank, puzzle, &SkillSolver::all())
+}
+
+pub fn store_puzzle_with(
+    bank: &mut Bank,
+    puzzle: &Puzzle,
+    solver: &SkillSolver,
+) -> Result<InsertResult, Error> {
+    let solved = solver.solve_puzzle(&puzzle.givens)?;
+    bank.insert_puzzle_with_trace(puzzle, &solved)
 }
 
 pub fn generate_one(rng: &mut impl Rng, options: &GenerateOptions) -> Result<Puzzle, Error> {

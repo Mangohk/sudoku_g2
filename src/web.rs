@@ -25,7 +25,11 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 
 use crate::bank::{Bank, FieldFilter, IdHit, IdLookup, PuzzlePage, PuzzleQuery, PuzzleRecord};
-use crate::generate::{generate_one_cancellable, random_seed, GenerateOptions};
+use crate::generate::{generate_one_cancellable, random_seed, store_puzzle, GenerateOptions};
+use crate::rescan::{
+    dismiss_rescan_error, request_pause, rescan_status, resume_rescan, start_rescan, RescanControl,
+    RescanRequest, RescanTarget,
+};
 use crate::trace::Step;
 use crate::{Error, InsertResult};
 
@@ -75,6 +79,7 @@ struct ServerInner {
     stop: Arc<AtomicBool>,
     tx: Sender<Command>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    rescan_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct Shared {
@@ -225,7 +230,6 @@ struct ListItem {
     created_at: String,
     skills_used: Option<String>,
     solvability: Option<String>,
-    /// No column stores this yet, so the value is null.
     hardest_technique: Option<String>,
     step_count: u64,
 }
@@ -236,7 +240,7 @@ struct ListResponse {
     total: i64,
     limit: u32,
     offset: u32,
-    /// True when a hardest-technique value was requested. That field is not stored.
+    /// Kept for older pages. Hardest technique is stored, so this is false.
     technique_unavailable: bool,
 }
 
@@ -251,7 +255,6 @@ struct DetailResponse {
     trace_catalog_rev: Option<String>,
     skills_used: Option<String>,
     solvability: Option<String>,
-    /// No column stores this yet, so the value is null.
     hardest_technique: Option<String>,
     steps: Vec<Step>,
 }
@@ -296,6 +299,7 @@ impl Server {
                 stop,
                 tx,
                 worker: Mutex::new(Some(worker)),
+                rescan_worker: Mutex::new(None),
             }),
         })
     }
@@ -311,6 +315,11 @@ impl Server {
             .route("/api/status", get(get_status))
             .route("/api/generate/start", post(post_start))
             .route("/api/generate/stop", post(post_stop))
+            .route("/api/rescan/start", post(post_rescan_start))
+            .route("/api/rescan/pause", post(post_rescan_pause))
+            .route("/api/rescan/resume", post(post_rescan_resume))
+            .route("/api/rescan/dismiss", post(post_rescan_dismiss))
+            .route("/api/rescan/status", get(get_rescan_status))
             .route("/api/puzzles", get(get_puzzles))
             .route("/api/puzzles/:id", get(get_puzzle))
             .with_state(self.clone())
@@ -408,6 +417,48 @@ impl Server {
         drop(status);
         StatusResponse::from_live(live, self.read_bank_count())
     }
+
+    fn spawn_rescan(&self, all: bool, start: bool) -> Result<Option<crate::RescanStatus>, String> {
+        let mut slot = lock(&self.inner.rescan_worker);
+        if let Some(handle) = slot.take() {
+            if !handle.is_finished() {
+                *slot = Some(handle);
+                return Err("a rescan is already running".into());
+            }
+        }
+        if !start {
+            let status = rescan_status(&self.inner.database).map_err(|err| err.to_string())?;
+            if status.as_ref().map(|item| item.status.as_str()) != Some("paused") {
+                return Err("there is no paused rescan to resume".into());
+            }
+        }
+        let database = self.inner.database.clone();
+        let handle = std::thread::Builder::new()
+            .name("sudoku-rescan".into())
+            .spawn(move || {
+                let control = RescanControl::new();
+                let result = if start {
+                    let request = RescanRequest {
+                        target: if all {
+                            RescanTarget::All
+                        } else {
+                            RescanTarget::Missing
+                        },
+                        force: false,
+                        enabled: crate::EnabledSet::all(),
+                    };
+                    start_rescan(&database, &request, &control, false, |_| {})
+                } else {
+                    resume_rescan(&database, &control, |_| {})
+                };
+                if let Err(err) = result {
+                    eprintln!("rescan: {err}");
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        *slot = Some(handle);
+        rescan_status(&self.inner.database).map_err(|err| err.to_string())
+    }
 }
 
 impl Drop for ServerInner {
@@ -415,6 +466,10 @@ impl Drop for ServerInner {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Command::Shutdown);
         if let Some(handle) = lock(&self.worker).take() {
+            let _ = handle.join();
+        }
+        let _ = request_pause(&self.database);
+        if let Some(handle) = lock(&self.rescan_worker).take() {
             let _ = handle.join();
         }
     }
@@ -497,7 +552,7 @@ fn run_job(
             Ok(None) => break,
             Ok(Some(puzzle)) => {
                 set_activity(shared, Activity::Storing);
-                match bank.insert_puzzle(&puzzle) {
+                match store_puzzle(&mut bank, &puzzle) {
                     Ok(InsertResult::Stored { .. }) => record_attempt(shared, Outcome::Stored),
                     Ok(InsertResult::Duplicate { .. }) => record_attempt(shared, Outcome::Skipped),
                     Err(err @ (Error::Database(_) | Error::Io(_))) => {
@@ -629,15 +684,64 @@ async fn post_stop(State(server): State<Server>) -> Response {
     Json(server.stop()).into_response()
 }
 
+async fn get_rescan_status(State(server): State<Server>) -> Response {
+    match rescan_status(&server.inner.database) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn post_rescan_start(State(server): State<Server>, body: axum::body::Bytes) -> Response {
+    let all = parse_rescan_all(&body);
+    match all {
+        Ok(all) => match server.spawn_rescan(all, true) {
+            Ok(status) => Json(status).into_response(),
+            Err(message) => json_error(StatusCode::CONFLICT, &message),
+        },
+        Err(message) => json_error(StatusCode::BAD_REQUEST, &message),
+    }
+}
+
+async fn post_rescan_pause(State(server): State<Server>) -> Response {
+    match request_pause(&server.inner.database) {
+        Ok(()) => get_rescan_status(State(server)).await,
+        Err(err) => json_error(StatusCode::CONFLICT, &err.to_string()),
+    }
+}
+
+async fn post_rescan_dismiss(State(server): State<Server>) -> Response {
+    match dismiss_rescan_error(&server.inner.database) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
+async fn post_rescan_resume(State(server): State<Server>) -> Response {
+    match server.spawn_rescan(false, false) {
+        Ok(status) => Json(status).into_response(),
+        Err(message) => json_error(StatusCode::CONFLICT, &message),
+    }
+}
+
+fn parse_rescan_all(bytes: &[u8]) -> Result<bool, String> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(false);
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| "rescan body must be a JSON object".to_string())?;
+    match value.get("all") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(all)) => Ok(*all),
+        Some(_) => Err("all must be true or false".into()),
+    }
+}
+
 async fn get_puzzles(State(server): State<Server>, Query(params): Query<ListParams>) -> Response {
     let query = match puzzle_query(&params) {
         Ok(query) => query,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, &message),
     };
-    let technique_unavailable = matches!(
-        query.hardest_technique,
-        FieldFilter::Contains(_) | FieldFilter::Equals(_)
-    );
+    let technique_unavailable = false;
     match Bank::open(&server.inner.database).and_then(|bank| bank.list_puzzles(&query)) {
         Ok(page) => Json(list_response(page, technique_unavailable)).into_response(),
         Err(Error::InvalidQuery(message)) => json_error(StatusCode::BAD_REQUEST, &message),
@@ -724,7 +828,7 @@ fn list_response(page: PuzzlePage, technique_unavailable: bool) -> ListResponse 
                 created_at: puzzle.created_at,
                 skills_used: puzzle.skills_used,
                 solvability: puzzle.solvability,
-                hardest_technique: None,
+                hardest_technique: puzzle.hardest_technique,
                 step_count: puzzle.step_count,
             })
             .collect(),
@@ -746,7 +850,7 @@ fn detail_response(record: PuzzleRecord, steps: Vec<Step>) -> DetailResponse {
         trace_catalog_rev: record.trace_catalog_rev,
         skills_used: record.skills_used,
         solvability: record.solvability,
-        hardest_technique: None,
+        hardest_technique: record.hardest_technique,
         steps,
     }
 }
@@ -1043,6 +1147,12 @@ mod tests {
         let css = include_str!("../web/style.css");
         let js = include_str!("../web/app.js");
         assert!(js.contains("step-skill"));
+        assert!(js.contains("Engine fallback"));
+        assert!(js.contains("normalizePuzzleId"));
+        assert!(js.contains("name=\"how-solved\"") || js.contains("how-solved"));
+        assert!(js.contains("shownDeduction"));
+        assert!(js.contains("noteFetchProblem"));
+        assert!(js.contains("formatCatalog"));
         assert!(!js.contains("eyebrow"));
         let rule = css.split(".step-skill").nth(1).expect("step title rule");
         assert!(rule.contains("#1c211e"));

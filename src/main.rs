@@ -10,8 +10,9 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use sudoku_generator::web::{ServeDefaults, Server, DEFAULT_PORT};
 use sudoku_generator::{
-    generate_into, random_seed, Bank, GenerateOptions, InsertResult, DEFAULT_CLUES,
-    DEFAULT_DATABASE,
+    generate_into_with, random_seed, request_pause, rescan_status, resume_rescan, start_rescan,
+    Bank, EnabledSet, GenerateOptions, InsertResult, RescanControl, RescanRequest, RescanTarget,
+    DEFAULT_CLUES, DEFAULT_DATABASE,
 };
 
 #[derive(Parser, Debug)]
@@ -31,6 +32,35 @@ enum CliCommand {
     Generate(GenerateArgs),
     /// Serve the local web UI and a start/stop generate loop.
     Serve(ServeArgs),
+    /// Re-solve stored puzzles and replace their traces.
+    ///
+    /// Givens and the unique solution are not changed. Only a complete,
+    /// replayable trace is written, together with skills_used, solvability,
+    /// and hardest_technique. Live counts are updated, unfinished (still not
+    /// finished by the 32 game skills), skipped, and errors.
+    ///
+    /// A full bank, including a 50,000 puzzle bank with no steps yet:
+    /// `sudoku-generator rescan start --all --database puzzles.sqlite`
+    ///
+    /// Ctrl-C pauses after the current puzzle. Continue with
+    /// `sudoku-generator rescan resume --database puzzles.sqlite`.
+    /// Another process can pause the run with `rescan pause`.
+    Rescan {
+        #[command(subcommand)]
+        action: RescanCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RescanCommand {
+    /// Start a rescan from the first matching puzzle.
+    Start(RescanStartArgs),
+    /// Pause a running rescan after the puzzle it is solving.
+    Pause(DbArgs),
+    /// Continue a paused rescan from the last saved puzzle.
+    Resume(DbArgs),
+    /// Print updated, unfinished, skipped, and error counts.
+    Status(DbArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -54,6 +84,57 @@ struct GenerateArgs {
     /// Keep removing clues until every remaining clue is required for uniqueness.
     #[arg(long)]
     minimal: bool,
+
+    /// Comma-separated game skill ids to enable. The default is all 32.
+    #[arg(long)]
+    techniques: Option<String>,
+
+    /// Comma-separated game skill ids to turn off. The rest stay enabled.
+    #[arg(long)]
+    disable: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+struct DbArgs {
+    /// SQLite database path.
+    #[arg(short = 'd', long, default_value = DEFAULT_DATABASE)]
+    database: PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct RescanStartArgs {
+    /// SQLite database path.
+    #[arg(short = 'd', long, default_value = DEFAULT_DATABASE)]
+    database: PathBuf,
+
+    /// Rescan every stored puzzle. Without this, only puzzles with no trace
+    /// and puzzles the game skills did not finish are solved again.
+    #[arg(long)]
+    all: bool,
+
+    /// Rescan one solvability value: game, appendix, or engine_only.
+    #[arg(long)]
+    solvability: Option<String>,
+
+    /// Rescan one puzzle id.
+    #[arg(long)]
+    puzzle: Option<String>,
+
+    /// Rewrite a trace even when it was produced by this same enabled set.
+    #[arg(long)]
+    force: bool,
+
+    /// Start over instead of refusing while a run is paused.
+    #[arg(long)]
+    restart: bool,
+
+    /// Comma-separated game skill ids to enable. The default is all 32.
+    #[arg(long)]
+    techniques: Option<String>,
+
+    /// Comma-separated game skill ids to turn off. The rest stay enabled.
+    #[arg(long)]
+    disable: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -93,6 +174,7 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match cli.command {
         CliCommand::Generate(args) => generate(args),
         CliCommand::Serve(args) => serve(args),
+        CliCommand::Rescan { action } => rescan(action),
     }
 }
 
@@ -117,6 +199,7 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error + Send +
     let options = GenerateOptions {
         target_clues: if args.minimal { None } else { Some(args.clues) },
     };
+    let solver = enabled_solver(args.techniques.as_deref(), args.disable.as_deref())?;
 
     println!("seed {seed}");
     println!("database {}", args.database.display());
@@ -127,7 +210,7 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error + Send +
 
     let mut bank = Bank::open(&args.database)?;
     let mut rng = StdRng::seed_from_u64(seed);
-    let report = generate_into(&mut bank, &mut rng, args.count, &options)?;
+    let report = generate_into_with(&mut bank, &mut rng, args.count, &options, &solver)?;
     for (index, result) in report.results.iter().enumerate() {
         match result {
             InsertResult::Stored {
@@ -159,6 +242,129 @@ fn generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error + Send +
         bank.puzzle_count()?
     );
     Ok(())
+}
+
+fn rescan(action: RescanCommand) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match action {
+        RescanCommand::Start(args) => rescan_start(args),
+        RescanCommand::Pause(args) => {
+            request_pause(&args.database)?;
+            println!("pause requested; the running rescan stops after the current puzzle");
+            Ok(())
+        }
+        RescanCommand::Resume(args) => {
+            let control = RescanControl::new();
+            arm_pause(&control);
+            let status = resume_rescan(&args.database, &control, print_rescan)?;
+            println!("rescan {}", status.status);
+            Ok(())
+        }
+        RescanCommand::Status(args) => {
+            match rescan_status(&args.database)? {
+                Some(status) => print_rescan(&status),
+                None => println!("no rescan has been started"),
+            }
+            Ok(())
+        }
+    }
+}
+
+fn rescan_start(args: RescanStartArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let target = if args.all {
+        RescanTarget::All
+    } else if let Some(id) = args.puzzle {
+        RescanTarget::Puzzle(id)
+    } else if let Some(value) = args.solvability {
+        RescanTarget::Solvability(value)
+    } else {
+        RescanTarget::Missing
+    };
+    let request = RescanRequest {
+        target,
+        force: args.force,
+        enabled: enabled_solver(args.techniques.as_deref(), args.disable.as_deref())?
+            .enabled()
+            .clone(),
+    };
+    println!(
+        "rescan {}  database {}",
+        target_label(&request.target),
+        args.database.display()
+    );
+    println!("Ctrl-C pauses after the current puzzle; `rescan resume` continues");
+    let control = RescanControl::new();
+    arm_pause(&control);
+    let status = start_rescan(
+        &args.database,
+        &request,
+        &control,
+        args.restart,
+        print_rescan,
+    )?;
+    println!("rescan {}", status.status);
+    Ok(())
+}
+
+fn target_label(target: &RescanTarget) -> String {
+    match target {
+        RescanTarget::Missing => {
+            "puzzles with no trace, and puzzles the game skills did not finish".into()
+        }
+        RescanTarget::All => "every stored puzzle".into(),
+        RescanTarget::Solvability(value) => format!("solvability {value}"),
+        RescanTarget::Puzzle(id) => format!("puzzle {id}"),
+    }
+}
+
+fn print_rescan(status: &sudoku_generator::RescanStatus) {
+    println!(
+        "updated {}  unfinished {}  skipped {}  errors {}  {}",
+        status.updated, status.unfinished, status.skipped, status.errors, status.status
+    );
+    if let Some(error) = &status.last_error {
+        println!("last error: {error}");
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
+fn arm_pause(control: &RescanControl) {
+    let flag = control.flag();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            runtime.block_on(async {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    });
+}
+
+fn enabled_solver(
+    techniques: Option<&str>,
+    disable: Option<&str>,
+) -> Result<sudoku_generator::SkillSolver, Box<dyn std::error::Error + Send + Sync>> {
+    if techniques.is_some() && disable.is_some() {
+        return Err("pass either --techniques or --disable, not both".into());
+    }
+    let enabled = if let Some(list) = techniques {
+        EnabledSet::only(&split_ids(list))?
+    } else if let Some(list) = disable {
+        EnabledSet::without(&split_ids(list))?
+    } else {
+        EnabledSet::all()
+    };
+    Ok(sudoku_generator::SkillSolver::new(enabled))
+}
+
+fn split_ids(list: &str) -> Vec<&str> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -237,7 +443,7 @@ mod cli_tests {
                 assert_eq!(serve_args.clues, 36);
                 assert!(!serve_args.minimal);
             }
-            CliCommand::Generate(_) => panic!("expected serve"),
+            CliCommand::Generate(_) | CliCommand::Rescan { .. } => panic!("expected serve"),
         }
     }
 
@@ -258,7 +464,7 @@ mod cli_tests {
                 assert!(generate_args.seed.is_none());
                 assert_eq!(generate_args.database, PathBuf::from("puzzles.sqlite"));
             }
-            CliCommand::Serve(_) => panic!("expected generate"),
+            CliCommand::Serve(_) | CliCommand::Rescan { .. } => panic!("expected generate"),
         }
     }
 }

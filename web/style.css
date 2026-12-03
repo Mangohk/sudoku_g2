@@ -210,10 +210,32 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 #filters {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
   gap: 0.75rem;
   margin-top: 0.8rem;
 }
+
+.how-solved {
+  grid-column: 1 / -1;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.how-solved legend {
+  padding: 0;
+  margin-bottom: 0.3rem;
+  font-size: 0.92rem;
+}
+.how-solved label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0.9rem 0.15rem 0;
+  white-space: nowrap;
+}
+.how-solved input { width: auto; }
 
 .filter-actions { grid-column: 1 / -1; }
 
@@ -254,8 +276,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 }
 
 .card.selected { border-color: var(--teal); box-shadow: inset 3px 0 0 var(--teal); }
+.card > span { min-width: 0; }
 .card h3 { font-family: "Avenir Next", "Segoe UI", sans-serif; font-size: 1rem; margin: 0; }
-.card p { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.88rem; }
+.card p {
+  margin: 0.2rem 0 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  overflow-wrap: break-word;
+}
 
 .board {
   display: grid;
@@ -307,9 +335,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .notes i {
   font-style: normal;
-  font-size: clamp(0.72rem, 1.8vw, 0.88rem);
-  font-weight: 650;
+  font-size: clamp(0.82rem, 2.1vw, 1rem);
+  font-weight: 700;
   color: #1c211e;
+  line-height: 1;
 }
 
 .boards {
@@ -324,7 +353,12 @@ figcaption { margin-bottom: 0.35rem; color: var(--muted); font-size: 0.9rem; }
 
 .meta { display: grid; grid-template-columns: 9rem 1fr; gap: 0.25rem 0.6rem; margin: 0.8rem 0; }
 .meta dt { color: var(--muted); }
-.meta dd { margin: 0; }
+.meta dd { margin: 0; min-width: 0; }
+.meta dd.prose {
+  font-family: inherit;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
 .mono { font-family: ui-monospace, "Cascadia Code", monospace; word-break: break-all; }
 
 .steps { margin-top: 0.5rem; }
@@ -335,8 +369,58 @@ figcaption { margin-bottom: 0.35rem; color: var(--muted); font-size: 0.9rem; }
   border-radius: 8px;
 }
 .empty-steps p, .empty { margin: 0.3rem 0; }
-.reason p { margin: 0.35rem 0; }
-.reason .label { display: block; color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.reason p { margin: 0.4rem 0; }
+.reason .label {
+  display: block;
+  color: #121612;
+  font-size: 1.15rem;
+  font-weight: 800;
+  letter-spacing: 0;
+  text-transform: none;
+  margin: 0.7rem 0 0.15rem;
+}
+.reason.engine {
+  border-left: 4px solid #3d3428;
+  padding-left: 0.75rem;
+  background: #f6f1e6;
+}
+.engine-badge {
+  display: inline-block;
+  margin: 0 0 0.35rem;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: #3d3428;
+  color: #f6f1e6;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.engine-note { color: #1c211e; font-weight: 650; }
+.engine-banner {
+  margin: 0.8rem 0 0;
+  padding: 0.7rem 0.8rem;
+  border-left: 4px solid #3d3428;
+  background: #f6f1e6;
+  color: #1c211e;
+}
+.engine-heading {
+  margin: 0.4rem 0 0.1rem;
+  color: #1c211e;
+  font-weight: 700;
+}
+.step-list button.engine { background: #f6f1e6; border-style: dashed; }
+.rescan-error {
+  margin-top: 0.7rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid #e0b2ab;
+  background: #fff7f5;
+  border-radius: 8px;
+}
+.rescan-error p { margin: 0.2rem 0; }
+#rescan-error-label { font-weight: 700; color: #1c211e; }
+#rescan-error-text { color: var(--stop); overflow-wrap: anywhere; }
+.rescan-error-actions { display: flex; gap: 0.45rem; margin-top: 0.45rem; }
 
 .legend { display: flex; gap: 0.9rem; padding: 0; margin: 0.6rem 0; list-style: none; color: var(--muted); font-size: 0.88rem; }
 .legend li { display: flex; align-items: center; gap: 0.35rem; }

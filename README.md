@@ -5,13 +5,15 @@ grid, proves uniqueness with dancing links, digs clues, and stores one row per
 puzzle shape in SQLite. A local web page can start and stop that same loop and
 browse the bank.
 
-The generator does not classify puzzles by skill, difficulty, or score. It also
-does not store rotations, reflections, band or stack swaps, or digit relabelings
-as extra puzzles. Those transforms are used only to recognize the same puzzle.
+The generator does not write a difficulty score. It stores a replayable trace
+from the 32 game skills, then derives `skills_used`, `solvability`, and
+`hardest_technique` from that trace. It does not store rotations, reflections,
+band or stack swaps, or digit relabelings as extra puzzles. Those transforms
+are used only to recognize the same puzzle.
 
-The 32 game skills and the 15 appendix methods are not implemented. The database
-already has a place for a full solving trace, and the web page will show one
-when it is stored.
+The 14 appendix human methods are not implemented. When the 32 game skills
+stall, dancing links completes the answer in labelled `dlx_csp` steps. The
+page replays stored steps and does not solve a puzzle to invent a trace.
 
 ## Build and test
 
@@ -25,8 +27,8 @@ The first run creates `puzzles.sqlite` and stores 3 puzzles. The second run
 generates the same puzzles and skips them because their canonical forms are
 already in the bank.
 
-`cargo test` covers DLX uniqueness, automorphism dedup, generate-and-store, and
-the local web API.
+`cargo test` covers DLX uniqueness, the 32 game skills, rescan pause and
+resume, automorphism dedup, generate-and-store, and the local web API.
 
 ## Local web UI
 
@@ -69,10 +71,9 @@ that short id or the full id; a bad id, a prefix that matches nothing, and a
 prefix that matches several puzzles each get a clear message.
 
 Filter by clue count and creation date. A date is an inclusive Hong Kong
-calendar day (`YYYY-MM-DD`, UTC+8), the same day shown on the cards. Skill and
-solvability filters read stored text. Not stored keeps rows whose value is
-empty. There is no hardest-technique column yet, so naming a technique matches
-nothing and the list says why.
+calendar day (`YYYY-MM-DD`, UTC+8), the same day shown on the cards. Skill,
+solvability, and hardest-technique filters read stored text. Not stored keeps
+rows whose value is empty.
 
 Open a puzzle to see the givens, the stored unique solution, the clue count,
 and the other stored fields. If `steps` has rows, the page replays that trace:
@@ -85,8 +86,44 @@ The page talks to:
 - `GET /api/status`
 - `POST /api/generate/start`
 - `POST /api/generate/stop`
+- `GET /api/rescan/status`
+- `POST /api/rescan/start`
+- `POST /api/rescan/pause`
+- `POST /api/rescan/resume`
 - `GET /api/puzzles`
 - `GET /api/puzzles/:id`
+
+## Rescan
+
+Puzzles already in the bank can be solved again without changing their givens
+or unique solution. The new trace is written only when it is complete enough
+to replay: every step has observation, deduction, action, a highlight pattern,
+and the candidate snapshot.
+
+The default pass is puzzles with no trace and puzzles the 32 game skills did
+not finish. That is the pass to use on a bank that was stored before traces
+existed. `--all` walks every row. `--force` rewrites a trace even when it was
+produced by the same enabled set.
+
+```bash
+cargo run -- rescan start --database puzzles.sqlite
+cargo run -- rescan start --all --database puzzles.sqlite
+cargo run -- rescan pause --database puzzles.sqlite
+cargo run -- rescan resume --database puzzles.sqlite
+cargo run -- rescan status --database puzzles.sqlite
+```
+
+Ctrl-C pauses after the current puzzle. `rescan resume` continues from the
+saved row, so a 50,000 puzzle bank can be stopped and started again. Each
+line prints live counts: updated, unfinished (still completed by dancing
+links rather than the 32 skills), skipped, and errors.
+
+`--techniques full_house,naked_single` or `--disable xy_chain` selects the
+enabled set. The default is all 32. The trace records the catalog revision
+and that set. The same flags work on `generate`.
+
+The local page has Start, Pause, and Resume for the same rescan. Whole bank
+matches `--all`.
 
 ## Command line
 
@@ -114,8 +151,11 @@ an attempt" until that search finishes.
 
 Each accepted row keeps the original givens, the unique solution, the clue
 count, the time of intake, and the min-lex canonical key. `puzzle_id` is the
-SHA-256 of that key. `skills_used`, `solvability`, and `trace_catalog_rev` are
-present and left null until a solver writes them. There is no score column.
+SHA-256 of that key. New puzzles also store `trace_catalog_rev`,
+`skills_used`, `solvability` (`game` or `engine_only`), and
+`hardest_technique` (the latest human skill in catalog order that appears;
+`dlx_csp` does not count). There is no score column. A rescan updates only
+those derived fields and the steps.
 
 `steps` is ready for the later trace: skill id, template id, facts, pattern
 roles, placements, eliminations, the short and detailed reason, observation,
@@ -140,13 +180,14 @@ src/symmetry.rs       automorphism group and min-lex key
 src/bank.rs           SQLite schema, intake, and puzzle list
 src/trace.rs          step, reason, highlight, and snapshot types
 src/catalog.rs        32 game skill ids and 15 appendix ids
-src/solver.rs         SolveWithTrace, the trait the skill solver will implement
-src/web.rs            loopback API and generate start/stop
-src/main.rs           one-shot generate and the serve command
+src/board.rs          candidate masks for the human techniques
+src/solver.rs         32-skill solver, DLX fallback, derived fields
+src/techniques.rs     the 32 game skills, in catalog order
+src/rescan.rs         pausable, resumable trace rescan
+src/web.rs            loopback API, generate and rescan control
+src/main.rs           generate, serve, and rescan commands
 web/                  static page served by the same process
 ```
 
-A later phase can implement `SolveWithTrace` against `catalog` and write
-`trace::Step` values through `Bank::insert_step` without moving the grid, DLX,
-or intake types. Uniqueness stays in `exact_cover`. The web page already
-replays steps that `insert_step` stored.
+Uniqueness stays in `exact_cover`. The web page replays steps that were
+stored. It does not run the solver when you open a puzzle.
