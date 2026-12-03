@@ -55,6 +55,31 @@
       <p id="notice" role="status"></p>
     </section>
 
+    <section id="rescan" class="card-block">
+      <div class="control-head">
+        <h2>Rescan</h2>
+        <p id="rescan-pill" class="pill stopped">Stopped</p>
+      </div>
+      <p id="rescan-activity">Add solving steps to puzzles already in the bank. Givens and the stored solution stay as they are.</p>
+      <div class="actions">
+        <label class="check" for="rescan-all">
+          <input id="rescan-all" type="checkbox">
+          Whole bank
+        </label>
+        <button type="button" id="rescan-start" class="primary">Start</button>
+        <button type="button" id="rescan-pause" class="danger" disabled>Pause</button>
+        <button type="button" id="rescan-resume" disabled>Resume</button>
+      </div>
+      <dl class="stats">
+        <div><dt>Updated</dt><dd id="rescan-updated">0</dd></div>
+        <div><dt>Unfinished</dt><dd id="rescan-unfinished">0</dd></div>
+        <div><dt>Skipped</dt><dd id="rescan-skipped">0</dd></div>
+        <div><dt>Errors</dt><dd id="rescan-errors">0</dd></div>
+      </dl>
+      <p class="hint">Start covers puzzles with no steps, and puzzles the game skills did not finish. Whole bank solves every row again. Pause keeps the place so Resume can continue.</p>
+      <p id="rescan-error" class="error" hidden></p>
+    </section>
+
     <section id="filters-section" class="card-block" aria-labelledby="filter-heading">
       <h2 id="filter-heading">Filters</h2>
       <form id="filters">
@@ -90,7 +115,7 @@
           </select>
         </label>
         <label for="technique-mode">Hardest technique
-          <select id="technique-mode" title="Not saved on any puzzle yet">
+          <select id="technique-mode" title="Latest human skill in the stored trace">
             <option value="any">Any</option>
             <option value="unset">Not stored</option>
             <option value="contains">Name contains</option>
@@ -105,7 +130,7 @@
           <button type="button" id="refresh">Refresh</button>
         </div>
       </form>
-      <p id="filter-hint" class="hint">Dates are inclusive Hong Kong days, written YYYY-MM-DD. Skills and how a puzzle can be solved match notes that have been saved; choose Not stored for puzzles without that note. Hardest technique is not saved on any puzzle yet, so naming one matches nothing.</p>
+      <p id="filter-hint" class="hint">Dates are inclusive Hong Kong days, written YYYY-MM-DD. Skills, solvability, and hardest technique match notes saved on the puzzle. Choose Not stored for puzzles that do not have that note yet.</p>
     </section>
 
       <section id="list-pane" class="card-block" aria-labelledby="list-heading">

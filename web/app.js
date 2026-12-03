@@ -15,6 +15,7 @@ const state = {
   showNotes: true,
   announcedState: null,
   announcedStored: null,
+  rescanUpdated: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -706,6 +707,44 @@ function resetFilters() {
   refreshList().catch((error) => setNotice(error.message, true));
 }
 
+function renderRescan(status) {
+  const pill = $("rescan-pill");
+  const running = status && status.status === "running";
+  const paused = status && status.status === "paused";
+  pill.textContent = running ? "Running" : paused ? "Paused" : "Stopped";
+  pill.className = running ? "pill running" : paused ? "pill stopping" : "pill stopped";
+  $("rescan-updated").textContent = status ? String(status.updated) : "0";
+  $("rescan-unfinished").textContent = status ? String(status.unfinished) : "0";
+  $("rescan-skipped").textContent = status ? String(status.skipped) : "0";
+  $("rescan-errors").textContent = status ? String(status.errors) : "0";
+  $("rescan-start").disabled = running;
+  $("rescan-pause").disabled = !running;
+  $("rescan-resume").disabled = !paused;
+  const error = $("rescan-error");
+  if (status && status.last_error) {
+    error.hidden = false;
+    error.textContent = status.last_error;
+  } else {
+    error.hidden = true;
+    error.textContent = "";
+  }
+}
+
+async function refreshRescan() {
+  const status = await api("/api/rescan/status");
+  renderRescan(status);
+  return status;
+}
+
+async function postRescan(path, body) {
+  const status = await api(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : "",
+  });
+  renderRescan(status);
+}
+
 async function poll() {
   if (pollBusy) return;
   pollBusy = true;
@@ -713,7 +752,14 @@ async function poll() {
     const previousBank = state.status ? state.status.bank_count : null;
     const previousStored = state.status ? state.status.stored : null;
     await refreshStatus();
-    if (state.status.bank_count !== previousBank || state.status.stored !== previousStored) {
+    const before = state.rescanUpdated;
+    const rescan = await refreshRescan();
+    state.rescanUpdated = rescan ? rescan.updated : 0;
+    if (
+      state.status.bank_count !== previousBank ||
+      state.status.stored !== previousStored ||
+      state.rescanUpdated !== before
+    ) {
       await refreshList();
     }
   } catch (error) {
@@ -726,6 +772,24 @@ async function poll() {
 function bindEvents() {
   startButton.addEventListener("click", () => startGeneration());
   stopButton.addEventListener("click", () => stopGeneration());
+  $("rescan-start").addEventListener("click", () => {
+    postRescan("/api/rescan/start", { all: $("rescan-all").checked }).catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error").textContent = error.message;
+    });
+  });
+  $("rescan-pause").addEventListener("click", () => {
+    postRescan("/api/rescan/pause").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error").textContent = error.message;
+    });
+  });
+  $("rescan-resume").addEventListener("click", () => {
+    postRescan("/api/rescan/resume").catch((error) => {
+      $("rescan-error").hidden = false;
+      $("rescan-error").textContent = error.message;
+    });
+  });
   minimalInput.addEventListener("change", () => renderStatus());
   $("filters").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -795,6 +859,7 @@ async function boot() {
   bindEvents();
   syncFilterInputs();
   await refreshStatus();
+  await refreshRescan();
   await refreshList();
   followHash();
   setInterval(poll, 1000);
