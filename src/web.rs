@@ -1149,6 +1149,10 @@ mod tests {
         assert!(js.contains("step-skill"));
         assert!(js.contains("Engine fallback"));
         assert!(js.contains("normalizePuzzleId"));
+        assert!(js.contains("name=\"how-solved\"") || js.contains("how-solved"));
+        assert!(js.contains("shownDeduction"));
+        assert!(js.contains("noteFetchProblem"));
+        assert!(js.contains("formatCatalog"));
         assert!(!js.contains("eyebrow"));
         let rule = css.split(".step-skill").nth(1).expect("step title rule");
         assert!(rule.contains("#1c211e"));

@@ -1083,10 +1083,21 @@ fn fish_move(
         format!(
             "{digit} uses {base_name} {base_s:?} and {cover_name} {cover_s:?}.{fin_s}"
         ),
-        "A fish locks the digit into the base, so the cover lines lose it outside that base."
-            .into(),
+        fish_deduction(digit, rows_are_base, &base_s, &cover_s),
         format!("Eliminate {digit} from {}.", join_labels(targets)),
     )
+}
+
+fn fish_deduction(digit: u8, rows_are_base: bool, base: &[usize], cover: &[usize]) -> String {
+    if rows_are_base {
+        format!(
+            "The only cells still open for {digit} in columns {cover:?} are in rows {base:?}, so {digit} cannot go in the other cells of those columns."
+        )
+    } else {
+        format!(
+            "The only cells still open for {digit} in rows {cover:?} are in columns {base:?}, so {digit} cannot go in the other cells of those rows."
+        )
+    }
 }
 
 fn skill_title(skill: &str) -> &'static str {
@@ -3405,6 +3416,10 @@ mod skill_tests {
         open(&mut board, 2, 0, &[1, 8]);
         let step = fires(&board, "x_wing");
         assert!(has_elim(&step, 2, 0, 1));
+        let deduction = step.reason.deduction.to_lowercase();
+        assert!(!deduction.contains("fish"), "{}", step.reason.deduction);
+        assert!(!deduction.contains("cover"), "{}", step.reason.deduction);
+        assert!(deduction.contains("cannot go"), "{}", step.reason.deduction);
     }
 
     #[test]

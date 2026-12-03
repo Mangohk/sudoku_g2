@@ -16,6 +16,7 @@ const state = {
   announcedState: null,
   announcedStored: null,
   rescanUpdated: 0,
+  fetchError: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -67,9 +68,26 @@ async function api(path, options) {
 }
 
 function setNotice(message, isError) {
+  state.fetchError = false;
   const notice = $("notice");
   notice.textContent = message || "";
   notice.classList.toggle("error", Boolean(isError) && Boolean(message));
+}
+
+function noteFetchProblem() {
+  if (state.status) return;
+  state.fetchError = true;
+  const notice = $("notice");
+  notice.textContent = "The page could not reach the local server. It will retry.";
+  notice.classList.add("error");
+}
+
+function clearFetchProblem() {
+  if (!state.fetchError) return;
+  state.fetchError = false;
+  const notice = $("notice");
+  notice.textContent = "";
+  notice.classList.remove("error");
 }
 
 function formatSolvability(value) {
@@ -90,18 +108,18 @@ const SKILL_NAMES = {
   hidden_pair: "Hidden Pair",
   naked_triple: "Naked Triple",
   hidden_triple: "Hidden Triple",
-  xy_wing: "XY-Wing",
-  xyz_wing: "XYZ-Wing",
+  xy_wing: "XY\u2011Wing",
+  xyz_wing: "XYZ\u2011Wing",
   naked_quad: "Naked Quad",
   hidden_quad: "Hidden Quad",
-  x_wing: "X-Wing",
-  w_wing: "W-Wing",
+  x_wing: "X\u2011Wing",
+  w_wing: "W\u2011Wing",
   skyscraper: "Skyscraper",
-  two_string_kite: "2-String Kite",
+  two_string_kite: "2\u2011String Kite",
   turbot_fish: "Turbot Fish",
   empty_rectangle: "Empty Rectangle",
-  wxyz_wing: "WXYZ-Wing",
-  finned_x_wing: "Finned X-Wing",
+  wxyz_wing: "WXYZ\u2011Wing",
+  finned_x_wing: "Finned X\u2011Wing",
   swordfish: "Swordfish",
   remote_pairs: "Remote Pairs",
   unique_rectangle: "Unique Rectangle",
@@ -233,7 +251,7 @@ function filtersAreDefault() {
     !$("created-after").value &&
     !$("created-before").value &&
     $("skills-mode").value === "any" &&
-    $("solvability").value === "any" &&
+    solvabilityValue() === "any" &&
     $("technique-mode").value === "any"
   );
 }
@@ -249,7 +267,7 @@ function filterParams() {
   if (skillsMode === "contains" && $("skills-value").value.trim()) {
     params.set("skills_used", $("skills-value").value.trim());
   }
-  const solvability = $("solvability").value;
+  const solvability = solvabilityValue();
   if (solvability !== "any") params.set("solvability", solvability);
   const techniqueMode = $("technique-mode").value;
   if (techniqueMode === "unset") params.set("hardest_technique", "unset");
@@ -259,6 +277,35 @@ function filterParams() {
   params.set("limit", String(state.limit));
   params.set("offset", String(state.offset));
   return params;
+}
+
+function shownDeduction(step) {
+  const reason = (step && step.reason) || {};
+  const facts = step && step.facts;
+  const fish = step && ["x_wing", "swordfish", "jellyfish", "finned_x_wing", "finned_swordfish"].includes(step.skill_id);
+  if (!fish || !facts || !Array.isArray(facts.base_lines) || !Array.isArray(facts.cover_lines)) {
+    return reason.deduction || "";
+  }
+  const digit = facts.digit;
+  const baseLines = facts.base_lines.join(", ");
+  const coverLines = facts.cover_lines.join(", ");
+  if (facts.base === "rows") {
+    return `The only cells still open for ${digit} in columns ${coverLines} are in rows ${baseLines}, so ${digit} cannot go in the other cells of those columns.`;
+  }
+  if (facts.base === "columns") {
+    return `The only cells still open for ${digit} in rows ${coverLines} are in columns ${baseLines}, so ${digit} cannot go in the other cells of those rows.`;
+  }
+  return reason.deduction || "";
+}
+
+function solvabilityValue() {
+  const picked = document.querySelector('input[name="how-solved"]:checked');
+  return picked ? picked.value : "any";
+}
+
+function setSolvability(value) {
+  const input = document.querySelector(`input[name="how-solved"][value="${value}"]`);
+  if (input) input.checked = true;
 }
 
 function syncFilterInputs() {
@@ -403,11 +450,12 @@ function renderPager() {
 
 function normalizePuzzleId(raw) {
   let text = String(raw || "").trim();
-  text = text.replace(/^https?:\/\/\S*#/i, "#");
-  for (let guard = 0; guard < 6; guard += 1) {
-    const next = text.replace(/^(?:#\/p\/|\/p\/|#)+/i, "");
-    if (next === text) break;
-    text = next.trim();
+  const hashAt = text.indexOf("#");
+  if (/^https?:/i.test(text) && hashAt !== -1) text = text.slice(hashAt);
+  let previous = "";
+  while (text !== previous) {
+    previous = text;
+    text = text.replace(/^#\/p\//i, "").replace(/^\/p\//i, "").replace(/^#/, "").trim();
   }
   return text;
 }
@@ -560,10 +608,10 @@ function renderDetail() {
   const meta = el("dl", { class: "meta" });
   meta.append(metaRow("Clues", String(detail.clue_count)));
   meta.append(metaRow("Created", formatTime(detail.created_at)));
-  meta.append(metaRow("How solved", formatSolvability(detail.solvability)));
-  meta.append(metaRow("Skills", formatSkillList(detail.skills_used)));
-  meta.append(metaRow("Technique", skillName(detail.hardest_technique)));
-  meta.append(metaRow("Catalog", formatStored(detail.trace_catalog_rev)));
+  meta.append(metaRow("How solved", formatSolvability(detail.solvability), "prose"));
+  meta.append(metaRow("Skills", formatSkillList(detail.skills_used), "prose"));
+  meta.append(metaRow("Technique", skillName(detail.hardest_technique), "prose"));
+  meta.append(metaRow("Catalog", formatCatalog(detail.trace_catalog_rev), "prose"));
   meta.append(metaRow("Steps", String((detail.steps || []).length)));
   meta.append(metaRow("Id", detail.puzzle_id));
   const facts = el("details", null, [el("summary", null, ["Stored details"])]);
@@ -578,9 +626,19 @@ function renderDetail() {
   }
 }
 
-function metaRow(term, value) {
+function formatCatalog(value) {
+  if (value == null || String(value).trim() === "") return "Not stored";
+  const text = String(value).trim();
+  const splitAt = text.indexOf(";");
+  const revision = splitAt === -1 ? "" : text.slice(0, splitAt);
+  const ids = splitAt === -1 ? text : text.slice(splitAt + 1);
+  const names = formatSkillList(ids);
+  return revision ? `${names} (${revision})` : names;
+}
+
+function metaRow(term, value, kind) {
   const fragment = document.createDocumentFragment();
-  fragment.append(el("dt", null, [term]), el("dd", { class: "mono" }, [value]));
+  fragment.append(el("dt", null, [term]), el("dd", { class: kind === "prose" ? "prose" : "mono" }, [value]));
   return fragment;
 }
 
@@ -725,11 +783,12 @@ function renderReason(step) {
     ["Action", "action"],
     ["Detail", "detailed"],
   ]) {
-    if (reason[key]) {
+    const text = key === "deduction" ? shownDeduction(step) : reason[key];
+    if (text) {
       any = true;
       const paragraph = el("p", null, []);
       paragraph.append(el("span", { class: "label" }, [label]));
-      paragraph.append(document.createTextNode(reason[key]));
+      paragraph.append(document.createTextNode(text));
       box.append(paragraph);
     }
   }
@@ -801,7 +860,7 @@ function resetFilters() {
   $("created-before").value = "";
   $("skills-mode").value = "any";
   $("skills-value").value = "";
-  $("solvability").value = "any";
+  setSolvability("any");
   $("technique-mode").value = "any";
   $("technique-value").value = "";
   syncFilterInputs();
@@ -862,6 +921,7 @@ async function poll() {
     const previousBank = state.status ? state.status.bank_count : null;
     const previousStored = state.status ? state.status.stored : null;
     await refreshStatus();
+    clearFetchProblem();
     const before = state.rescanUpdated;
     const openId = state.selectedId;
     const rescan = await refreshRescan();
@@ -878,7 +938,7 @@ async function poll() {
       await loadDetail(openId);
     }
   } catch (error) {
-    setNotice(error.message, true);
+    noteFetchProblem();
   } finally {
     pollBusy = false;
   }
@@ -993,11 +1053,9 @@ function followHash() {
 async function boot() {
   bindEvents();
   syncFilterInputs();
-  await refreshStatus();
-  await refreshRescan();
-  await refreshList();
   followHash();
+  await poll();
   setInterval(poll, 1000);
 }
 
-boot().catch((error) => setNotice(error.message, true));
+boot().catch(() => noteFetchProblem());

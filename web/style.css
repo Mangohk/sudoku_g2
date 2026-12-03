@@ -215,7 +215,27 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   margin-top: 0.8rem;
 }
 
-#filters label.wide { grid-column: span 2; }
+.how-solved {
+  grid-column: 1 / -1;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.how-solved legend {
+  padding: 0;
+  margin-bottom: 0.3rem;
+  font-size: 0.92rem;
+}
+.how-solved label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0.9rem 0.15rem 0;
+  white-space: nowrap;
+}
+.how-solved input { width: auto; }
 
 .filter-actions { grid-column: 1 / -1; }
 
@@ -333,7 +353,12 @@ figcaption { margin-bottom: 0.35rem; color: var(--muted); font-size: 0.9rem; }
 
 .meta { display: grid; grid-template-columns: 9rem 1fr; gap: 0.25rem 0.6rem; margin: 0.8rem 0; }
 .meta dt { color: var(--muted); }
-.meta dd { margin: 0; }
+.meta dd { margin: 0; min-width: 0; }
+.meta dd.prose {
+  font-family: inherit;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
 .mono { font-family: ui-monospace, "Cascadia Code", monospace; word-break: break-all; }
 
 .steps { margin-top: 0.5rem; }
@@ -347,12 +372,12 @@ figcaption { margin-bottom: 0.35rem; color: var(--muted); font-size: 0.9rem; }
 .reason p { margin: 0.4rem 0; }
 .reason .label {
   display: block;
-  color: #1c211e;
-  font-size: 0.84rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 0.12rem;
+  color: #121612;
+  font-size: 1.15rem;
+  font-weight: 800;
+  letter-spacing: 0;
+  text-transform: none;
+  margin: 0.7rem 0 0.15rem;
 }
 .reason.engine {
   border-left: 4px solid #3d3428;

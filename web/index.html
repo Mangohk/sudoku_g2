@@ -5,7 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sudoku Generator 2</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=20261203c">
+  <script>
+    (function () {
+      var hash = location.hash || "";
+      if (hash.indexOf("#/p/") !== 0) return;
+      var text = hash;
+      for (var i = 0; i < 6; i += 1) {
+        var next = text.replace(/^(?:#\/p\/|\/p\/|#)+/i, "");
+        if (next === text) break;
+        text = next;
+      }
+      if (/^[0-9a-fA-F]{4,64}$/.test(text)) {
+        var clean = "#/p/" + text.toLowerCase();
+        if (location.hash !== clean) location.replace(clean);
+      }
+    })();
+  </script>
 </head>
 <body>
   <a class="skip" href="#control">Skip to controls</a>
@@ -112,15 +128,14 @@
         <label for="skills-value">Skill name
           <input id="skills-value" type="text" placeholder="naked single" disabled>
         </label>
-        <label class="wide" for="solvability">How it can be solved
-          <select id="solvability" title="Saved only after a human-style solve. Not a difficulty score.">
-            <option value="any">Any</option>
-            <option value="unset">Not stored</option>
-            <option value="game">Usual game skills</option>
-            <option value="appendix">Needs an extra method</option>
-            <option value="engine_only">Computer solver only</option>
-          </select>
-        </label>
+        <fieldset class="how-solved">
+          <legend>How it can be solved</legend>
+          <label><input type="radio" name="how-solved" value="any" checked> Any</label>
+          <label><input type="radio" name="how-solved" value="unset"> Not stored</label>
+          <label><input type="radio" name="how-solved" value="game"> Usual game skills</label>
+          <label><input type="radio" name="how-solved" value="appendix"> Needs an extra method</label>
+          <label><input type="radio" name="how-solved" value="engine_only"> Computer solver only</label>
+        </fieldset>
         <label for="technique-mode">Hardest technique
           <select id="technique-mode" title="Latest human skill in the stored trace">
             <option value="any">Any</option>
@@ -164,7 +179,7 @@
         <div id="detail-body" hidden></div>
     </section>
   </main>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261203c"></script>
   <noscript>This page needs JavaScript to talk to the local API.</noscript>
 </body>
 </html>
