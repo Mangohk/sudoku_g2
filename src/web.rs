@@ -332,6 +332,7 @@ impl Server {
             .route("/api/rescan/status", get(get_rescan_status))
             .route("/api/puzzles", get(get_puzzles))
             .route("/api/puzzles/:id", get(get_puzzle))
+            .route("/api/stats", get(get_stats))
             .with_state(self.clone())
     }
 
@@ -769,6 +770,13 @@ fn parse_rescan_all(bytes: &[u8]) -> Result<bool, String> {
     }
 }
 
+async fn get_stats(State(server): State<Server>) -> Response {
+    match Bank::open(&server.inner.database).and_then(|bank| bank.technique_stats()) {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
+}
+
 async fn get_puzzles(State(server): State<Server>, Query(params): Query<ListParams>) -> Response {
     let query = match puzzle_query(&params) {
         Ok(query) => query,
@@ -1193,6 +1201,27 @@ mod tests {
         assert!(!html.contains("max=\"1000\""));
         assert!(html.contains("min=\"0\""));
         assert!(html.contains("0 keeps going until Stop"));
+    }
+
+    #[test]
+    fn statistics_tab_asks_the_bank_for_technique_counts() {
+        let html = include_str!("../web/index.html");
+        let js = include_str!("../web/app.js");
+        assert!(html.contains("id=\"tab-stats\""));
+        assert!(html.contains(">Statistics<"));
+        assert!(html.contains("id=\"stats-pane\""));
+        assert!(js.contains("/api/stats"));
+        assert!(js.contains("unsolved_by_skills"));
+        assert!(js.contains("Existing skills cannot finish"));
+        assert!(js.contains("not_stored"));
+        assert!(!js.contains("techniques.sort"));
+        for tech in crate::catalog::GAME {
+            assert!(
+                js.contains(&format!("{}:", tech.id)),
+                "missing label for {}",
+                tech.id
+            );
+        }
     }
 
     #[test]

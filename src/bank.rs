@@ -110,6 +110,27 @@ pub struct PuzzlePage {
     pub offset: u32,
 }
 
+/// How many puzzles sit in one hardest-skill bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TechniqueCount {
+    pub skill_id: String,
+    pub count: i64,
+}
+
+/// Bank-wide counts by the hardest game skill that finishes a puzzle.
+///
+/// A puzzle is in exactly one place: a catalog skill when `solvability` is
+/// `game` and `hardest_technique` is that skill, `unsolved_by_skills` when
+/// `solvability` is `engine_only`, or `not_stored` otherwise. An `engine_only`
+/// puzzle is not also counted under a skill that ran before the fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TechniqueStats {
+    pub total: i64,
+    pub techniques: Vec<TechniqueCount>,
+    pub unsolved_by_skills: i64,
+    pub not_stored: i64,
+}
+
 /// A puzzle found while resolving a short id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IdHit {
@@ -403,6 +424,56 @@ impl Bank {
             .conn
             .query_row("SELECT COUNT(*) FROM puzzles", [], |row| row.get(0))?;
         Ok(count)
+    }
+
+    /// Count every puzzle once, by hardest game skill or the unsolved bucket.
+    ///
+    /// `techniques` is the 32 game skills in catalog order, including zeros.
+    /// `dlx_csp` is not a skill bucket. `engine_only` rows are counted only in
+    /// `unsolved_by_skills`, even when `hardest_technique` names a game skill
+    /// that ran before the fallback.
+    pub fn technique_stats(&self) -> Result<TechniqueStats, Error> {
+        let mut counts = vec![0_i64; crate::catalog::GAME.len()];
+        let mut stmt = self.conn.prepare(
+            "SELECT solvability, hardest_technique, COUNT(*)
+             FROM puzzles
+             GROUP BY solvability, hardest_technique",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut unsolved_by_skills = 0_i64;
+        let mut not_stored = 0_i64;
+        let mut total = 0_i64;
+        for row in rows {
+            let (solvability, hardest, count) = row?;
+            total += count;
+            match solvability.as_deref() {
+                Some("engine_only") => unsolved_by_skills += count,
+                Some("game") => match game_skill_index(hardest.as_deref()) {
+                    Some(index) => counts[index] += count,
+                    None => not_stored += count,
+                },
+                _ => not_stored += count,
+            }
+        }
+        Ok(TechniqueStats {
+            total,
+            techniques: crate::catalog::GAME
+                .iter()
+                .zip(counts)
+                .map(|(tech, count)| TechniqueCount {
+                    skill_id: tech.id.to_string(),
+                    count,
+                })
+                .collect(),
+            unsolved_by_skills,
+            not_stored,
+        })
     }
 
     pub fn get(&self, puzzle_id: &str) -> Result<Option<PuzzleRecord>, Error> {
@@ -949,6 +1020,14 @@ fn utc_now() -> String {
     format_unix_utc(secs)
 }
 
+fn game_skill_index(hardest: Option<&str>) -> Option<usize> {
+    let id = hardest?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    crate::catalog::GAME.iter().position(|tech| tech.id == id)
+}
+
 fn format_unix_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let tod = secs % 86_400;
@@ -1275,6 +1354,81 @@ mod tests {
 
         assert_eq!(like_contains("100%"), "%100\\%%");
         assert_eq!(like_contains("a_b"), "%a\\_b%");
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn technique_stats_counts_each_puzzle_in_exactly_one_bucket() {
+        let path = temp_db("stats");
+        let mut bank = Bank::open(&path).unwrap();
+        let mut ids = Vec::new();
+        for seed in [11_u64, 22, 33, 44, 55, 66, 77, 88, 99] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let solution = fill_grid(&mut rng).unwrap();
+            let InsertResult::Stored { puzzle_id, .. } = bank
+                .insert_puzzle(&Puzzle {
+                    givens: solution,
+                    solution,
+                })
+                .unwrap()
+            else {
+                panic!("seed {seed} was not a new puzzle");
+            };
+            ids.push(puzzle_id);
+        }
+        let labels = [
+            ("game", Some("naked_single")),
+            ("game", Some("naked_single")),
+            ("game", Some("xy_chain")),
+            ("engine_only", Some("naked_single")),
+            ("engine_only", Some("dlx_csp")),
+            ("game", Some("dlx_csp")),
+            ("game", None),
+            ("appendix", Some("xy_chain")),
+        ];
+        for (id, (solvability, technique)) in ids.iter().zip(labels) {
+            bank.conn
+                .execute(
+                    "UPDATE puzzles SET solvability = ?2, hardest_technique = ?3 WHERE puzzle_id = ?1",
+                    params![id, solvability, technique],
+                )
+                .unwrap();
+        }
+
+        let stats = bank.technique_stats().unwrap();
+        assert_eq!(stats.total, 9);
+        assert_eq!(stats.techniques.len(), crate::catalog::GAME.len());
+        assert_eq!(
+            stats
+                .techniques
+                .iter()
+                .map(|row| row.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            crate::catalog::GAME
+                .iter()
+                .map(|tech| tech.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(stats.techniques.iter().all(|row| row.skill_id != "dlx_csp"));
+        let count = |id: &str| {
+            stats
+                .techniques
+                .iter()
+                .find(|row| row.skill_id == id)
+                .unwrap()
+                .count
+        };
+        assert_eq!(count("naked_single"), 2);
+        assert_eq!(count("xy_chain"), 1);
+        assert_eq!(count("full_house"), 0);
+        assert_eq!(stats.unsolved_by_skills, 2);
+        assert_eq!(stats.not_stored, 4);
+        let summed = stats.techniques.iter().map(|row| row.count).sum::<i64>()
+            + stats.unsolved_by_skills
+            + stats.not_stored;
+        assert_eq!(summed, stats.total);
 
         drop(bank);
         cleanup(&path);
