@@ -70,16 +70,24 @@ cargo run -- generate --count 5 --seed 42 --minimal
 ```
 
 The page has two tabs. **Puzzles** is the generator, rescan, filters, and list.
-**Statistics** counts every puzzle in the current database once. A puzzle the
-32 game skills finish is counted under its hardest technique, in catalog
-order, including skills with a count of 0. A puzzle they do not finish
+**Statistics** counts every puzzle in the current database once. The counts
+live in a `puzzle_stats` table. Storing a puzzle updates that table in the
+same transaction, and so does a later write that changes solvability or the
+hardest technique, including rescan. A duplicate or a rejected puzzle does
+not change the counts. The first time an older database is opened, the table
+is filled from the puzzles already stored. `GET /api/stats` reads the table.
+A puzzle the 32 game skills finish is counted under its hardest technique, in
+catalog order, including skills with a count of 0. A puzzle they do not finish
 (`solvability` `engine_only`) is counted only as Existing skills cannot
 finish, not also under a skill from the steps before dancing links.
 `dlx_csp` is not a hardest-technique row. Not stored is a puzzle with no
-solvability yet. The rows add up to the bank. Opening the tab loads the
-counts again, and they update after a generate or rescan changes the bank.
+solvability yet, or a game puzzle with no catalog hardest skill. The rows add
+up to the bank. Opening the tab loads the counts again, and they update after
+a generate or rescan changes the bank.
 
-The puzzle list is newest first. Each card shows a short id. Open by id accepts
+The puzzle list is newest first. Each request returns one page, 24 puzzles by
+default and at most 100. The page query does not count steps for the rest of
+the bank. Each card shows a short id. Open by id accepts
 that short id or the full id; a bad id, a prefix that matches nothing, and a
 prefix that matches several puzzles each get a clear message.
 
@@ -169,7 +177,7 @@ SHA-256 of that key. New puzzles also store `trace_catalog_rev`,
 `skills_used`, `solvability` (`game` or `engine_only`), and
 `hardest_technique` (the latest human skill in catalog order that appears;
 `dlx_csp` does not count). There is no score column. A rescan updates only
-those derived fields and the steps.
+those derived fields, the steps, and the stored statistics counts.
 
 `steps` is ready for the later trace: skill id, template id, facts, pattern
 roles, placements, eliminations, the short and detailed reason, observation,
