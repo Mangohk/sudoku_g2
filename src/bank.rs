@@ -9,10 +9,12 @@
 //! The `steps` table is ready for facts, reasons, highlights, and candidate
 //! snapshots. There is no difficulty, band, or score column.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{named_params, params, Connection, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -178,7 +180,8 @@ impl Bank {
             });
         };
         let created_at = utc_now();
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO puzzles (
                 puzzle_id, givens, solution, canonical_key, clue_count, created_at,
                 trace_catalog_rev, skills_used, solvability, hardest_technique
@@ -192,6 +195,9 @@ impl Bank {
                 created_at,
             ],
         )?;
+        // No solvability yet, so the new row is the not-stored bucket.
+        add_stat(&tx, None, None)?;
+        tx.commit()?;
         Ok(InsertResult::Stored {
             puzzle_id: ready.puzzle_id,
             clue_count: ready.clue_count,
@@ -237,6 +243,11 @@ impl Bank {
         for step in &solved.trace.steps {
             write_step(&tx, &ready.puzzle_id, step)?;
         }
+        add_stat(
+            &tx,
+            Some(solved.solvability),
+            solved.hardest_technique.as_deref(),
+        )?;
         tx.commit()?;
         Ok(InsertResult::Stored {
             puzzle_id: ready.puzzle_id,
@@ -257,6 +268,11 @@ impl Bank {
         let solution = crate::grid::Grid::parse(&record.solution)?;
         crate::solver::trace::check_replay(&givens, &solution, &solved.trace)?;
         let tx = self.conn.transaction()?;
+        let (old_solvability, old_hardest): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT solvability, hardest_technique FROM puzzles WHERE puzzle_id = ?1",
+            params![puzzle_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         tx.execute("DELETE FROM steps WHERE puzzle_id = ?1", params![puzzle_id])?;
         for step in &solved.trace.steps {
             write_step(&tx, puzzle_id, step)?;
@@ -276,6 +292,13 @@ impl Bank {
         if changed != 1 {
             return Err(Error::InvalidStep(format!("unknown puzzle {puzzle_id}")));
         }
+        move_stat(
+            &tx,
+            old_solvability.as_deref(),
+            old_hardest.as_deref(),
+            Some(solved.solvability),
+            solved.hardest_technique.as_deref(),
+        )?;
         tx.commit()?;
         let after = self.get(puzzle_id)?.expect("puzzle remains");
         if after.givens != record.givens || after.solution != record.solution {
@@ -318,11 +341,19 @@ impl Bank {
         }))
     }
 
-    /// List stored puzzles, newest first.
+    /// List one page of stored puzzles, newest first.
     ///
     /// `hardest_technique`, `skills_used`, and `solvability` match the stored
     /// text. A null value is included only for [`FieldFilter::Any`] or
     /// [`FieldFilter::Unset`].
+    ///
+    /// The page statement does not count steps. A correlated `COUNT(*)` on
+    /// `steps` in the select list is evaluated before `LIMIT`, and the default
+    /// clue range `0..=81` sends SQLite through `idx_puzzles_clue_count` and a
+    /// sort of the whole bank. Vacuous filters are omitted so the default page
+    /// is a short walk of `idx_puzzles_created_at`. Step totals are read
+    /// afterwards, and only for the rows on this page. The pager total is a
+    /// separate `COUNT(*)` on `puzzles`.
     pub fn list_puzzles(&self, query: &PuzzleQuery) -> Result<PuzzlePage, Error> {
         if query.clue_min > query.clue_max || query.clue_max > 81 {
             return Err(Error::InvalidQuery(
@@ -334,83 +365,43 @@ impl Bank {
         } else {
             query.limit.min(MAX_PAGE)
         };
-        let skills_mode = filter_mode(&query.skills_used);
-        let skills_value = filter_value(&query.skills_used);
-        let skills_like = filter_like(&query.skills_used);
-        let solv_mode = filter_mode(&query.solvability);
-        let solv_value = filter_value(&query.solvability);
-        let solv_like = filter_like(&query.solvability);
-        let hard_mode = filter_mode(&query.hardest_technique);
-        let hard_value = filter_value(&query.hardest_technique);
-        let hard_like = filter_like(&query.hardest_technique);
-        let created_after = query.created_after.as_deref();
-        let created_before = query.created_before.as_deref();
-        let clue_min = i64::from(query.clue_min);
-        let clue_max = i64::from(query.clue_max);
-        let limit_param = i64::from(limit);
-        let offset_param = i64::from(query.offset);
-
+        let (where_clause, args) = puzzle_where(query);
         let total: i64 = self.conn.query_row(
-            &format!("SELECT COUNT(*) FROM puzzles WHERE {PUZZLE_FILTER}"),
-            named_params! {
-                ":clue_min": clue_min,
-                ":clue_max": clue_max,
-                ":created_after": created_after,
-                ":created_before": created_before,
-                ":skills_mode": skills_mode,
-                ":skills_value": skills_value,
-                ":skills_like": skills_like,
-                ":solv_mode": solv_mode,
-                ":solv_value": solv_value,
-                ":solv_like": solv_like,
-                ":hard_mode": hard_mode,
-                ":hard_value": hard_value,
-                ":hard_like": hard_like,
-            },
+            &format!("SELECT COUNT(*) FROM puzzles{where_clause}"),
+            params_from_iter(args.iter()),
             |row| row.get(0),
         )?;
 
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT puzzle_id, givens, clue_count, created_at, skills_used, solvability,
-                    hardest_technique,
-                    (SELECT COUNT(*) FROM steps s WHERE s.puzzle_id = puzzles.puzzle_id) AS step_count
-             FROM puzzles
-             WHERE {PUZZLE_FILTER}
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT :limit OFFSET :offset"
-        ))?;
-        let rows = stmt.query_map(
-            named_params! {
-                ":clue_min": clue_min,
-                ":clue_max": clue_max,
-                ":created_after": created_after,
-                ":created_before": created_before,
-                ":skills_mode": skills_mode,
-                ":skills_value": skills_value,
-                ":skills_like": skills_like,
-                ":solv_mode": solv_mode,
-                ":solv_value": solv_value,
-                ":solv_like": solv_like,
-                ":hard_mode": hard_mode,
-                ":hard_value": hard_value,
-                ":hard_like": hard_like,
-                ":limit": limit_param,
-                ":offset": offset_param,
-            },
-            |row| {
-                Ok(PuzzleSummary {
-                    puzzle_id: row.get(0)?,
-                    givens: row.get(1)?,
-                    clue_count: row.get::<_, i64>(2)? as u8,
-                    created_at: row.get(3)?,
-                    skills_used: row.get(4)?,
-                    solvability: row.get(5)?,
-                    hardest_technique: row.get(6)?,
-                    step_count: row.get::<_, i64>(7)? as u64,
-                })
-            },
+        let mut page_args = args;
+        page_args.push(Value::Integer(i64::from(limit)));
+        page_args.push(Value::Integer(i64::from(query.offset)));
+        let mut stmt = self.conn.prepare(&list_page_sql(&where_clause))?;
+        let rows = stmt.query_map(params_from_iter(page_args.iter()), |row| {
+            Ok(PuzzleSummary {
+                puzzle_id: row.get(0)?,
+                givens: row.get(1)?,
+                clue_count: row.get::<_, i64>(2)? as u8,
+                created_at: row.get(3)?,
+                skills_used: row.get(4)?,
+                solvability: row.get(5)?,
+                hardest_technique: row.get(6)?,
+                step_count: 0,
+            })
+        })?;
+        let mut puzzles = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let counts = step_counts(
+            &self.conn,
+            &puzzles
+                .iter()
+                .map(|puzzle| puzzle.puzzle_id.clone())
+                .collect::<Vec<_>>(),
         )?;
-        let puzzles = rows.collect::<Result<Vec<_>, _>>()?;
+        for puzzle in &mut puzzles {
+            if let Some(count) = counts.get(&puzzle.puzzle_id) {
+                puzzle.step_count = *count;
+            }
+        }
         Ok(PuzzlePage {
             puzzles,
             total,
@@ -428,49 +419,41 @@ impl Bank {
 
     /// Count every puzzle once, by hardest game skill or the unsolved bucket.
     ///
+    /// Reads the stored `puzzle_stats` rows. Those rows are updated in the
+    /// same transaction as intake and as any later change to `solvability` or
+    /// `hardest_technique`, and they are filled from the puzzles already in
+    /// the file the first time an older database is opened.
+    ///
     /// `techniques` is the 32 game skills in catalog order, including zeros.
     /// `dlx_csp` is not a skill bucket. `engine_only` rows are counted only in
     /// `unsolved_by_skills`, even when `hardest_technique` names a game skill
     /// that ran before the fallback.
     pub fn technique_stats(&self) -> Result<TechniqueStats, Error> {
-        let mut counts = vec![0_i64; crate::catalog::GAME.len()];
-        let mut stmt = self.conn.prepare(
-            "SELECT solvability, hardest_technique, COUNT(*)
-             FROM puzzles
-             GROUP BY solvability, hardest_technique",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT bucket, count FROM puzzle_stats")?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
-        let mut unsolved_by_skills = 0_i64;
-        let mut not_stored = 0_i64;
-        let mut total = 0_i64;
+        let mut stored = HashMap::new();
         for row in rows {
-            let (solvability, hardest, count) = row?;
-            total += count;
-            match solvability.as_deref() {
-                Some("engine_only") => unsolved_by_skills += count,
-                Some("game") => match game_skill_index(hardest.as_deref()) {
-                    Some(index) => counts[index] += count,
-                    None => not_stored += count,
-                },
-                _ => not_stored += count,
-            }
+            let (bucket, count) = row?;
+            stored.insert(bucket, count);
         }
+        let techniques = crate::catalog::GAME
+            .iter()
+            .map(|tech| TechniqueCount {
+                skill_id: tech.id.to_string(),
+                count: stored.get(tech.id).copied().unwrap_or(0),
+            })
+            .collect::<Vec<_>>();
+        let unsolved_by_skills = stored.get(STATS_UNSOLVED).copied().unwrap_or(0);
+        let not_stored = stored.get(STATS_NOT_STORED).copied().unwrap_or(0);
+        let total =
+            techniques.iter().map(|row| row.count).sum::<i64>() + unsolved_by_skills + not_stored;
         Ok(TechniqueStats {
             total,
-            techniques: crate::catalog::GAME
-                .iter()
-                .zip(counts)
-                .map(|(tech, count)| TechniqueCount {
-                    skill_id: tech.id.to_string(),
-                    count,
-                })
-                .collect(),
+            techniques,
             unsolved_by_skills,
             not_stored,
         })
@@ -719,7 +702,42 @@ impl Bank {
         self.migrate_candidate_bytes()?;
         self.ensure_hardest_column()?;
         self.ensure_rescan_error_puzzle()?;
+        self.ensure_puzzle_stats()?;
         Ok(())
+    }
+
+    /// Create `puzzle_stats` and, the first time, fill it from `puzzles`.
+    ///
+    /// Later opens only check the marker. Rebuilding on every open would scan
+    /// the bank again on each `/api/stats` request, because the server opens
+    /// the database per request.
+    fn ensure_puzzle_stats(&self) -> Result<(), Error> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS puzzle_stats (
+                bucket TEXT PRIMARY KEY,
+                count INTEGER NOT NULL CHECK (count >= 0)
+            );
+            ",
+        )?;
+        if self.stats_ready()? {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?;
+        if stats_ready_on(&tx)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        rebuild_puzzle_stats(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn stats_ready(&self) -> Result<bool, Error> {
+        stats_ready_on(&self.conn)
     }
 
     fn ensure_rescan_error_puzzle(&self) -> Result<(), Error> {
@@ -875,53 +893,220 @@ impl Bank {
     }
 }
 
-const PUZZLE_FILTER: &str = "
-clue_count >= :clue_min AND clue_count <= :clue_max
-AND (:created_after IS NULL OR created_at >= :created_after)
-AND (:created_before IS NULL OR created_at <= :created_before)
-AND (
-    :skills_mode = 'any'
-    OR (:skills_mode = 'unset' AND skills_used IS NULL)
-    OR (:skills_mode = 'equals' AND skills_used = :skills_value)
-    OR (:skills_mode = 'contains' AND skills_used LIKE :skills_like ESCAPE '\\')
-)
-AND (
-    :solv_mode = 'any'
-    OR (:solv_mode = 'unset' AND solvability IS NULL)
-    OR (:solv_mode = 'equals' AND solvability = :solv_value)
-    OR (:solv_mode = 'contains' AND solvability LIKE :solv_like ESCAPE '\\')
-)
-AND (
-    :hard_mode = 'any'
-    OR (:hard_mode = 'unset' AND hardest_technique IS NULL)
-    OR (:hard_mode = 'equals' AND hardest_technique = :hard_value)
-    OR (:hard_mode = 'contains' AND hardest_technique LIKE :hard_like ESCAPE '\\')
-)
-";
+const STATS_READY_KEY: &str = "puzzle_stats";
+const STATS_UNSOLVED: &str = "unsolved_by_skills";
+const STATS_NOT_STORED: &str = "not_stored";
 
-fn filter_mode(filter: &FieldFilter) -> &'static str {
-    match filter {
-        FieldFilter::Any => "any",
-        FieldFilter::Unset => "unset",
-        FieldFilter::Equals(value) if value.is_empty() => "any",
-        FieldFilter::Equals(_) => "equals",
-        FieldFilter::Contains(value) if value.is_empty() => "any",
-        FieldFilter::Contains(_) => "contains",
+/// `WHERE` fragment, including the leading space, or empty when every puzzle matches.
+///
+/// A clue range of 0 through 81 is omitted. It matches the column check, but
+/// SQLite still picks `idx_puzzles_clue_count` and then sorts. The same is
+/// true of `(:param IS NULL OR column ...)` predicates: the planner cannot
+/// see that the bound value makes them vacuous.
+fn puzzle_where(query: &PuzzleQuery) -> (String, Vec<Value>) {
+    let mut preds = Vec::new();
+    let mut args = Vec::new();
+    if query.clue_min > 0 || query.clue_max < 81 {
+        preds.push("clue_count >= ? AND clue_count <= ?".to_string());
+        args.push(Value::Integer(i64::from(query.clue_min)));
+        args.push(Value::Integer(i64::from(query.clue_max)));
+    }
+    if let Some(after) = &query.created_after {
+        preds.push("created_at >= ?".to_string());
+        args.push(Value::Text(after.clone()));
+    }
+    if let Some(before) = &query.created_before {
+        preds.push("created_at <= ?".to_string());
+        args.push(Value::Text(before.clone()));
+    }
+    push_text_filter(&mut preds, &mut args, "skills_used", &query.skills_used);
+    push_text_filter(&mut preds, &mut args, "solvability", &query.solvability);
+    push_text_filter(
+        &mut preds,
+        &mut args,
+        "hardest_technique",
+        &query.hardest_technique,
+    );
+    if preds.is_empty() {
+        (String::new(), args)
+    } else {
+        (format!(" WHERE {}", preds.join(" AND ")), args)
     }
 }
 
-fn filter_value(filter: &FieldFilter) -> String {
+fn push_text_filter(
+    preds: &mut Vec<String>,
+    args: &mut Vec<Value>,
+    column: &str,
+    filter: &FieldFilter,
+) {
     match filter {
-        FieldFilter::Equals(value) | FieldFilter::Contains(value) => value.clone(),
-        FieldFilter::Any | FieldFilter::Unset => String::new(),
+        FieldFilter::Any => {}
+        FieldFilter::Unset => preds.push(format!("{column} IS NULL")),
+        FieldFilter::Equals(value) if value.is_empty() => {}
+        FieldFilter::Equals(value) => {
+            preds.push(format!("{column} = ?"));
+            args.push(Value::Text(value.clone()));
+        }
+        FieldFilter::Contains(value) if value.is_empty() => {}
+        FieldFilter::Contains(value) => {
+            preds.push(format!("{column} LIKE ? ESCAPE '\\'"));
+            args.push(Value::Text(like_contains(value)));
+        }
     }
 }
 
-fn filter_like(filter: &FieldFilter) -> String {
-    match filter {
-        FieldFilter::Contains(value) if !value.is_empty() => like_contains(value),
-        _ => "%".to_string(),
+fn list_page_sql(where_clause: &str) -> String {
+    format!(
+        "SELECT puzzle_id, givens, clue_count, created_at, skills_used, solvability,
+                hardest_technique
+         FROM puzzles{where_clause}
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ? OFFSET ?"
+    )
+}
+
+fn step_counts(conn: &Connection, ids: &[String]) -> Result<HashMap<String, u64>, Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
     }
+    let mut sql = String::from("SELECT puzzle_id, COUNT(*) FROM steps WHERE puzzle_id IN (");
+    for (index, _) in ids.iter().enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push_str(") GROUP BY puzzle_id");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+    })?;
+    let mut counts = HashMap::new();
+    for row in rows {
+        let (id, count) = row?;
+        counts.insert(id, count);
+    }
+    Ok(counts)
+}
+
+fn stats_ready_on(conn: &Connection) -> Result<bool, Error> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            params![STATS_READY_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("ready"))
+}
+
+fn stats_buckets() -> Vec<&'static str> {
+    let mut buckets: Vec<&str> = crate::catalog::GAME.iter().map(|tech| tech.id).collect();
+    buckets.push(STATS_UNSOLVED);
+    buckets.push(STATS_NOT_STORED);
+    buckets
+}
+
+/// One bucket per puzzle. `engine_only` is never also a game skill, and
+/// `dlx_csp` is never a hardest-technique bucket.
+fn stats_bucket(solvability: Option<&str>, hardest: Option<&str>) -> &'static str {
+    match solvability {
+        Some("engine_only") => STATS_UNSOLVED,
+        Some("game") => match game_skill_index(hardest) {
+            Some(index) => crate::catalog::GAME[index].id,
+            None => STATS_NOT_STORED,
+        },
+        _ => STATS_NOT_STORED,
+    }
+}
+
+fn add_stat(
+    conn: &Connection,
+    solvability: Option<&str>,
+    hardest: Option<&str>,
+) -> Result<(), Error> {
+    adjust_stat(conn, stats_bucket(solvability, hardest), 1)
+}
+
+fn move_stat(
+    conn: &Connection,
+    from_solvability: Option<&str>,
+    from_hardest: Option<&str>,
+    to_solvability: Option<&str>,
+    to_hardest: Option<&str>,
+) -> Result<(), Error> {
+    let from = stats_bucket(from_solvability, from_hardest);
+    let to = stats_bucket(to_solvability, to_hardest);
+    if from == to {
+        return Ok(());
+    }
+    adjust_stat(conn, from, -1)?;
+    adjust_stat(conn, to, 1)?;
+    Ok(())
+}
+
+fn adjust_stat(conn: &Connection, bucket: &str, delta: i64) -> Result<(), Error> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let changed = conn.execute(
+        "UPDATE puzzle_stats SET count = count + ?1 WHERE bucket = ?2",
+        params![delta, bucket],
+    )?;
+    if changed != 1 {
+        return Err(Error::InvalidQuery(format!(
+            "statistics bucket {bucket} is missing"
+        )));
+    }
+    Ok(())
+}
+
+fn rebuild_puzzle_stats(conn: &Connection) -> Result<(), Error> {
+    let mut grouped = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT solvability, hardest_technique, COUNT(*)
+             FROM puzzles
+             GROUP BY solvability, hardest_technique",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            grouped.push(row?);
+        }
+    }
+    let mut counts: HashMap<&str, i64> = stats_buckets()
+        .into_iter()
+        .map(|bucket| (bucket, 0))
+        .collect();
+    for (solvability, hardest, count) in grouped {
+        let bucket = stats_bucket(solvability.as_deref(), hardest.as_deref());
+        let Some(slot) = counts.get_mut(bucket) else {
+            return Err(Error::InvalidQuery(format!(
+                "statistics bucket {bucket} is missing"
+            )));
+        };
+        *slot += count;
+    }
+    conn.execute("DELETE FROM puzzle_stats", [])?;
+    for (bucket, count) in counts {
+        conn.execute(
+            "INSERT INTO puzzle_stats (bucket, count) VALUES (?1, ?2)",
+            params![bucket, count],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES (?1, 'ready')
+         ON CONFLICT(key) DO UPDATE SET value = 'ready'",
+        params![STATS_READY_KEY],
+    )?;
+    Ok(())
 }
 
 fn like_contains(value: &str) -> String {
@@ -1360,45 +1545,375 @@ mod tests {
     }
 
     #[test]
-    fn technique_stats_counts_each_puzzle_in_exactly_one_bucket() {
-        let path = temp_db("stats");
+    fn list_page_is_capped_and_reads_only_that_page() {
+        let path = temp_db("page");
         let mut bank = Bank::open(&path).unwrap();
         let mut ids = Vec::new();
-        for seed in [11_u64, 22, 33, 44, 55, 66, 77, 88, 99] {
+        for (index, seed) in [3_u64, 4, 5, 6, 7].into_iter().enumerate() {
             let mut rng = StdRng::seed_from_u64(seed);
             let solution = fill_grid(&mut rng).unwrap();
-            let InsertResult::Stored { puzzle_id, .. } = bank
-                .insert_puzzle(&Puzzle {
-                    givens: solution,
-                    solution,
-                })
-                .unwrap()
+            let mut givens = solution;
+            if index % 2 == 1 {
+                givens.clear_index(0);
+            }
+            let InsertResult::Stored { puzzle_id, .. } =
+                bank.insert_puzzle(&Puzzle { givens, solution }).unwrap()
             else {
-                panic!("seed {seed} was not a new puzzle");
+                panic!("seed {seed} was already stored");
             };
-            ids.push(puzzle_id);
-        }
-        let labels = [
-            ("game", Some("naked_single")),
-            ("game", Some("naked_single")),
-            ("game", Some("xy_chain")),
-            ("engine_only", Some("naked_single")),
-            ("engine_only", Some("dlx_csp")),
-            ("game", Some("dlx_csp")),
-            ("game", None),
-            ("appendix", Some("xy_chain")),
-        ];
-        for (id, (solvability, technique)) in ids.iter().zip(labels) {
             bank.conn
                 .execute(
-                    "UPDATE puzzles SET solvability = ?2, hardest_technique = ?3 WHERE puzzle_id = ?1",
-                    params![id, solvability, technique],
+                    "UPDATE puzzles SET created_at = ?1 WHERE puzzle_id = ?2",
+                    params![format!("2024-01-0{}T00:00:00Z", index + 1), puzzle_id],
                 )
                 .unwrap();
+            let steps = [0_u32, 2, 0, 1, 3][index];
+            for step_index in 0..steps {
+                let mut step = listed_step();
+                step.index = step_index;
+                bank.insert_step(&puzzle_id, &step).unwrap();
+            }
+            ids.push(puzzle_id);
         }
+        // Newest first: ids[4], ids[3], ids[2], ids[1], ids[0].
+        let (clause, args) = puzzle_where(&PuzzleQuery::default());
+        assert!(clause.is_empty(), "{clause}");
+        let plan = explain_page(bank.connection(), &clause, &args);
+        assert!(
+            plan.contains("idx_puzzles_created_at"),
+            "default page should walk the created_at index:\n{plan}"
+        );
+        assert!(
+            !plan.to_ascii_lowercase().contains("steps"),
+            "default page should not count steps:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "default page should not sort the bank:\n{plan}"
+        );
 
+        let mut wide = PuzzleQuery::default();
+        wide.limit = 100;
+        assert_eq!(bank.list_puzzles(&wide).unwrap().limit, 100);
+        wide.limit = 101;
+        assert_eq!(bank.list_puzzles(&wide).unwrap().limit, 100);
+        wide.limit = 500;
+        let capped = bank.list_puzzles(&wide).unwrap();
+        assert_eq!(capped.limit, 100);
+        assert_eq!(capped.puzzles.len(), 5);
+        assert_eq!(capped.puzzles[0].puzzle_id, ids[4]);
+        assert_eq!(capped.puzzles[0].step_count, 3);
+
+        let mut page = PuzzleQuery::default();
+        page.limit = 2;
+        page.offset = 2;
+        let middle = bank.list_puzzles(&page).unwrap();
+        assert_eq!(middle.total, 5);
+        assert_eq!(middle.limit, 2);
+        assert_eq!(middle.offset, 2);
+        assert_eq!(middle.puzzles.len(), 2);
+        assert_eq!(middle.puzzles[0].puzzle_id, ids[2]);
+        assert_eq!(middle.puzzles[0].clue_count, 81);
+        assert_eq!(middle.puzzles[0].step_count, 0);
+        assert_eq!(middle.puzzles[1].puzzle_id, ids[1]);
+        assert_eq!(middle.puzzles[1].clue_count, 80);
+        assert_eq!(middle.puzzles[1].step_count, 2);
+
+        page.offset = 10;
+        let past = bank.list_puzzles(&page).unwrap();
+        assert!(past.puzzles.is_empty());
+        assert_eq!(past.total, 5);
+        assert_eq!(past.offset, 10);
+
+        let mut clues = PuzzleQuery::default();
+        clues.clue_min = 80;
+        clues.clue_max = 80;
+        clues.limit = 1;
+        clues.offset = 1;
+        let (clue_clause, clue_args) = puzzle_where(&clues);
+        assert!(clue_clause.contains("clue_count"), "{clue_clause}");
+        assert!(!list_page_sql(&clue_clause)
+            .to_ascii_lowercase()
+            .contains("steps"));
+        let clue_plan = explain_page(bank.connection(), &clue_clause, &clue_args);
+        assert!(
+            !clue_plan.to_ascii_lowercase().contains("steps"),
+            "filtered page should not count steps:\n{clue_plan}"
+        );
+        let only_sparse = bank.list_puzzles(&clues).unwrap();
+        assert_eq!(only_sparse.total, 2);
+        assert_eq!(only_sparse.puzzles.len(), 1);
+        assert_eq!(only_sparse.puzzles[0].puzzle_id, ids[1]);
+        assert_eq!(only_sparse.puzzles[0].step_count, 2);
+
+        let mut dated = PuzzleQuery::default();
+        dated.created_after = Some("2024-01-03T00:00:00Z".into());
+        dated.limit = 1;
+        dated.offset = 2;
+        let third = bank.list_puzzles(&dated).unwrap();
+        assert_eq!(third.total, 3);
+        assert_eq!(third.puzzles.len(), 1);
+        assert_eq!(third.puzzles[0].puzzle_id, ids[2]);
+        assert_eq!(third.puzzles[0].step_count, 0);
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn stats_table_matches_classification_after_inserts_skips_and_changes() {
+        let path = temp_db("stats-live");
+        let mut bank = Bank::open(&path).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(4);
+        let solution = fill_grid(&mut rng).unwrap();
+        let mut partial_givens = solution;
+        for index in [0_usize, 1, 9, 10, 80] {
+            partial_givens.clear_index(index);
+        }
+        let partial = Puzzle {
+            givens: partial_givens,
+            solution,
+        };
+        let limited = crate::solver::SkillSolver::new(
+            crate::solver::EnabledSet::only(&["full_house"]).unwrap(),
+        );
+        let limited_solved = limited.solve_puzzle(&partial.givens).unwrap();
+        assert_eq!(limited_solved.solvability, "engine_only");
+        assert_eq!(
+            limited_solved.hardest_technique.as_deref(),
+            Some("full_house")
+        );
+        let InsertResult::Stored {
+            puzzle_id: partial_id,
+            ..
+        } = bank
+            .insert_puzzle_with_trace(&partial, &limited_solved)
+            .unwrap()
+        else {
+            panic!("expected the partial puzzle to be stored");
+        };
+        let after_engine = bank.technique_stats().unwrap();
+        assert_eq!(after_engine, classified_from_rows(&bank));
+        assert_eq!(after_engine.total, 1);
+        assert_eq!(after_engine.unsolved_by_skills, 1);
+        assert_eq!(skill_count(&after_engine, "full_house"), 0);
+        assert_eq!(stats_total(&bank), 1);
+
+        let duplicate = bank
+            .insert_puzzle_with_trace(&partial, &limited_solved)
+            .unwrap();
+        assert!(matches!(duplicate, InsertResult::Duplicate { .. }));
+        assert_eq!(bank.puzzle_count().unwrap(), 1);
+        assert_eq!(bank.technique_stats().unwrap(), after_engine);
+
+        let mut first_rng = StdRng::seed_from_u64(1);
+        let mut second_rng = StdRng::seed_from_u64(2);
+        let first = fill_grid(&mut first_rng).unwrap();
+        let second = fill_grid(&mut second_rng).unwrap();
+        let mut ambiguous = Grid::empty();
+        for index in 0..81 {
+            if first.cells()[index] == second.cells()[index] {
+                ambiguous.set_index(index, first.cells()[index]);
+            }
+        }
+        let rejected = bank.insert_puzzle(&Puzzle {
+            givens: ambiguous,
+            solution: first,
+        });
+        assert!(matches!(rejected, Err(Error::NotUnique { .. })));
+        assert_eq!(bank.puzzle_count().unwrap(), 1);
+        assert_eq!(bank.technique_stats().unwrap(), after_engine);
+
+        let mut plain_rng = StdRng::seed_from_u64(8);
+        let plain = fill_grid(&mut plain_rng).unwrap();
+        bank.insert_puzzle(&Puzzle {
+            givens: plain,
+            solution: plain,
+        })
+        .unwrap();
+
+        let mut game_rng = StdRng::seed_from_u64(9);
+        let game_solution = fill_grid(&mut game_rng).unwrap();
+        let mut game_givens = game_solution;
+        game_givens.clear_index(0);
+        let game = Puzzle {
+            givens: game_givens,
+            solution: game_solution,
+        };
+        let solver = crate::solver::SkillSolver::all();
+        let game_solved = solver.solve_puzzle(&game.givens).unwrap();
+        assert_eq!(game_solved.solvability, "game");
+        let game_skill = game_solved
+            .hardest_technique
+            .clone()
+            .expect("one empty cell finishes on a game skill");
+        let InsertResult::Stored { .. } =
+            bank.insert_puzzle_with_trace(&game, &game_solved).unwrap()
+        else {
+            panic!("expected the one-cell puzzle to be stored");
+        };
+        let skipped = bank.insert_puzzle(&game).unwrap();
+        assert!(matches!(skipped, InsertResult::Duplicate { .. }));
+
+        let before_rescan = bank.technique_stats().unwrap();
+        assert_eq!(before_rescan, classified_from_rows(&bank));
+        assert_eq!(before_rescan.total, 3);
+        assert_eq!(before_rescan.unsolved_by_skills, 1);
+        assert_eq!(before_rescan.not_stored, 1);
+        assert_eq!(skill_count(&before_rescan, &game_skill), 1);
+        assert_eq!(
+            skill_count(&before_rescan, "full_house"),
+            i64::from(game_skill == "full_house")
+        );
+
+        let rescanned = solver.solve_puzzle(&partial.givens).unwrap();
+        assert_eq!(rescanned.solvability, "game");
+        assert_eq!(rescanned.hardest_technique.as_deref(), Some("naked_single"));
+        bank.replace_trace(&partial_id, &rescanned).unwrap();
+        let after = bank.technique_stats().unwrap();
+        assert_eq!(after, classified_from_rows(&bank));
+        assert_eq!(after.total, 3);
+        assert_eq!(after.unsolved_by_skills, 0);
+        assert_eq!(after.not_stored, 1);
+        assert_eq!(
+            skill_count(&after, "naked_single"),
+            1 + i64::from(game_skill == "naked_single")
+        );
+        assert_eq!(
+            skill_count(&after, "full_house"),
+            i64::from(game_skill == "full_house")
+        );
+        assert!(after.techniques.iter().all(|row| row.skill_id != "dlx_csp"));
+        assert_eq!(after.techniques.len(), crate::catalog::GAME.len());
+        assert_eq!(stats_total(&bank), after.total);
+        assert_eq!(stats_total(&bank), bank.puzzle_count().unwrap());
+
+        bank.replace_trace(&partial_id, &rescanned).unwrap();
+        assert_eq!(bank.technique_stats().unwrap(), after);
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn backfill_stats_match_an_existing_bank_and_are_not_rebuilt() {
+        let path = temp_db("stats-backfill");
+        let labels = [
+            (Some("game"), Some("naked_single")),
+            (Some("game"), Some("naked_single")),
+            (Some("game"), Some("xy_chain")),
+            (Some("engine_only"), Some("naked_single")),
+            (Some("engine_only"), Some("dlx_csp")),
+            (Some("game"), Some("dlx_csp")),
+            (Some("game"), None),
+            (Some("appendix"), Some("xy_chain")),
+            (None, None),
+        ];
+        write_legacy_bank(&path, &labels);
+
+        let bank = Bank::open(&path).unwrap();
         let stats = bank.technique_stats().unwrap();
+        assert_stats_shape(&stats);
+        assert_eq!(stats, classified_from_rows(&bank));
+        assert_eq!(skill_count(&stats, "naked_single"), 2);
+        assert_eq!(skill_count(&stats, "xy_chain"), 1);
+        assert_eq!(skill_count(&stats, "full_house"), 0);
+        assert_eq!(stats.unsolved_by_skills, 2);
+        assert_eq!(stats.not_stored, 4);
         assert_eq!(stats.total, 9);
+        drop(bank);
+
+        let bank = Bank::open(&path).unwrap();
+        assert_eq!(bank.technique_stats().unwrap().total, 9);
+        bank.connection()
+            .execute(
+                "UPDATE puzzle_stats SET count = count + 3 WHERE bucket = 'not_stored'",
+                [],
+            )
+            .unwrap();
+        drop(bank);
+
+        let bank = Bank::open(&path).unwrap();
+        let poisoned = bank.technique_stats().unwrap();
+        assert_eq!(
+            poisoned.not_stored, 7,
+            "a later open must read puzzle_stats instead of scanning puzzles"
+        );
+        assert_eq!(poisoned.unsolved_by_skills, 2);
+        assert_eq!(skill_count(&poisoned, "naked_single"), 2);
+        assert_eq!(poisoned.total, 12);
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    fn listed_step() -> Step {
+        let mut candidates = vec![0_u16; 81];
+        candidates[0] = 1 << 4;
+        Step {
+            index: 0,
+            skill_id: "naked_single".into(),
+            template_id: "naked_single.standard".into(),
+            facts: serde_json::json!({"cell": "R1C1", "digit": 5}),
+            pattern: vec![PatternCell {
+                r: 0,
+                c: 0,
+                role: "placement".into(),
+                notes: vec![5],
+            }],
+            placements: vec![Placement { r: 0, c: 0, d: 5 }],
+            eliminations: vec![],
+            reason: Reason {
+                short: "R1C1 can only be 5.".into(),
+                detailed: "Every other digit is already used in the row, column, or box.".into(),
+                observation: "R1C1 has only 5 left in its notes.".into(),
+                deduction: "A cell with one candidate must be that digit.".into(),
+                action: "Place 5 in R1C1.".into(),
+            },
+            candidates_after: candidates,
+        }
+    }
+
+    fn explain_page(
+        conn: &Connection,
+        where_clause: &str,
+        args: &[rusqlite::types::Value],
+    ) -> String {
+        let sql = list_page_sql(where_clause);
+        let mut bound = args.to_vec();
+        bound.push(rusqlite::types::Value::Integer(24));
+        bound.push(rusqlite::types::Value::Integer(0));
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params_from_iter(bound.iter()), |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n")
+    }
+
+    fn skill_count(stats: &TechniqueStats, id: &str) -> i64 {
+        stats
+            .techniques
+            .iter()
+            .find(|row| row.skill_id == id)
+            .unwrap()
+            .count
+    }
+
+    fn stats_total(bank: &Bank) -> i64 {
+        bank.connection()
+            .query_row(
+                "SELECT COALESCE(SUM(count), 0) FROM puzzle_stats",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn assert_stats_shape(stats: &TechniqueStats) {
         assert_eq!(stats.techniques.len(), crate::catalog::GAME.len());
         assert_eq!(
             stats
@@ -1412,26 +1927,99 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(stats.techniques.iter().all(|row| row.skill_id != "dlx_csp"));
-        let count = |id: &str| {
-            stats
-                .techniques
-                .iter()
-                .find(|row| row.skill_id == id)
-                .unwrap()
-                .count
-        };
-        assert_eq!(count("naked_single"), 2);
-        assert_eq!(count("xy_chain"), 1);
-        assert_eq!(count("full_house"), 0);
-        assert_eq!(stats.unsolved_by_skills, 2);
-        assert_eq!(stats.not_stored, 4);
         let summed = stats.techniques.iter().map(|row| row.count).sum::<i64>()
             + stats.unsolved_by_skills
             + stats.not_stored;
         assert_eq!(summed, stats.total);
+    }
 
-        drop(bank);
-        cleanup(&path);
+    /// Classify stored rows the way the statistics tab does, without reading
+    /// `puzzle_stats`. This is the independent check for the stored counts.
+    fn classified_from_rows(bank: &Bank) -> TechniqueStats {
+        let mut counts = vec![0_i64; crate::catalog::GAME.len()];
+        let mut unsolved_by_skills = 0_i64;
+        let mut not_stored = 0_i64;
+        let mut total = 0_i64;
+        let mut stmt = bank
+            .connection()
+            .prepare("SELECT solvability, hardest_technique FROM puzzles")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (solvability, hardest) = row.unwrap();
+            total += 1;
+            match solvability.as_deref() {
+                Some("engine_only") => unsolved_by_skills += 1,
+                Some("game") => match game_skill_index(hardest.as_deref()) {
+                    Some(index) => counts[index] += 1,
+                    None => not_stored += 1,
+                },
+                _ => not_stored += 1,
+            }
+        }
+        let stats = TechniqueStats {
+            total,
+            techniques: crate::catalog::GAME
+                .iter()
+                .zip(counts)
+                .map(|(tech, count)| TechniqueCount {
+                    skill_id: tech.id.to_string(),
+                    count,
+                })
+                .collect(),
+            unsolved_by_skills,
+            not_stored,
+        };
+        assert_stats_shape(&stats);
+        stats
+    }
+
+    fn write_legacy_bank(path: &Path, rows: &[(Option<&str>, Option<&str>)]) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE puzzles (
+                puzzle_id TEXT PRIMARY KEY,
+                givens TEXT NOT NULL CHECK (length(givens) = 81),
+                solution TEXT NOT NULL CHECK (length(solution) = 81),
+                canonical_key TEXT NOT NULL UNIQUE,
+                clue_count INTEGER NOT NULL CHECK (clue_count BETWEEN 0 AND 81),
+                created_at TEXT NOT NULL,
+                trace_catalog_rev TEXT,
+                skills_used TEXT,
+                solvability TEXT CHECK (
+                    solvability IS NULL
+                    OR solvability IN ('game', 'appendix', 'engine_only')
+                ),
+                hardest_technique TEXT
+            );
+            ",
+        )
+        .unwrap();
+        let line = "1".repeat(81);
+        for (index, (solvability, technique)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO puzzles (
+                    puzzle_id, givens, solution, canonical_key, clue_count, created_at,
+                    trace_catalog_rev, skills_used, solvability, hardest_technique
+                 ) VALUES (?1, ?2, ?2, ?3, 81, '2020-01-01T00:00:00Z', NULL, NULL, ?4, ?5)",
+                params![
+                    format!("legacy{index:02}"),
+                    line,
+                    format!("legacy-key-{index:02}"),
+                    solvability,
+                    technique,
+                ],
+            )
+            .unwrap();
+        }
     }
 
     fn column_names(bank: &Bank, table: &str) -> Vec<String> {

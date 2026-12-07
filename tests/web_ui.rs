@@ -816,6 +816,10 @@ async fn stats_api_keeps_engine_only_out_of_skill_buckets() {
         )
         .unwrap();
     }
+    // Intake already counted these rows as not stored. Clear the marker so the
+    // next open fills puzzle_stats from the classified rows, as an older bank would.
+    conn.execute("DELETE FROM schema_meta WHERE key = 'puzzle_stats'", [])
+        .unwrap();
     drop(conn);
 
     let server = server(&path);
