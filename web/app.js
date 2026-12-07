@@ -19,7 +19,14 @@ const state = {
   fetchError: false,
   page: "puzzles",
   stats: null,
+  statsClass: null,
+  statsPuzzles: [],
+  statsTotal: 0,
+  statsLimit: 100,
+  statsOffset: 0,
 };
+
+const CLASS_PAGE = 100;
 
 const $ = (id) => document.getElementById(id);
 const cluesInput = $("clues");
@@ -35,6 +42,7 @@ const placeholder = $("detail-placeholder");
 const backButton = $("back");
 let defaultsApplied = false;
 let pollBusy = false;
+let classRequest = 0;
 
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -388,9 +396,7 @@ function showPage(page) {
   $("stats-pane").hidden = !statistics;
   $("tab-puzzles").setAttribute("aria-selected", statistics ? "false" : "true");
   $("tab-stats").setAttribute("aria-selected", statistics ? "true" : "false");
-  if (statistics) {
-    refreshStats().catch((error) => showStatsError(error.message));
-  }
+  if (statistics) loadStatistics();
 }
 
 function showStatsError(message) {
@@ -405,15 +411,35 @@ function formatShare(count, total) {
   return Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
 }
 
-function statRow(label, count, total, kind) {
+function statRow(label, count, total, kind, classId) {
   const classes = [];
   if (kind) classes.push(kind);
   if (count === 0 && kind !== "total") classes.push("zero");
-  return el("tr", { class: classes.join(" ") || null }, [
+  const open = Boolean(classId && state.statsClass && state.statsClass.id === classId);
+  if (open) classes.push("open");
+  const cells = [
     el("th", { scope: "row" }, [label]),
     el("td", { class: "num" }, [String(count)]),
     el("td", { class: "num" }, [formatShare(count, total)]),
-  ]);
+  ];
+  if (classId) {
+    const button = el(
+      "button",
+      {
+        type: "button",
+        class: open ? "list selected" : "list",
+        id: `class-list-${classId}`,
+        "aria-pressed": open ? "true" : "false",
+        "aria-label": `List ${label}`,
+      },
+      ["List"],
+    );
+    button.addEventListener("click", () => openClassList(classId, label));
+    cells.push(el("td", { class: "list-cell" }, [button]));
+  } else {
+    cells.push(el("td"));
+  }
+  return el("tr", { class: classes.join(" ") || null }, cells);
 }
 
 function renderStats() {
@@ -437,15 +463,16 @@ function renderStats() {
         el("th", { scope: "col" }, ["Hardest technique"]),
         el("th", { scope: "col", class: "num" }, ["Puzzles"]),
         el("th", { scope: "col", class: "num" }, ["Share"]),
+        el("th", { scope: "col" }, ["List"]),
       ]),
     ]),
   );
   const rows = el("tbody");
   for (const row of techniques) {
-    rows.append(statRow(skillName(row.skill_id), Number(row.count) || 0, total, ""));
+    rows.append(statRow(skillName(row.skill_id), Number(row.count) || 0, total, "", row.skill_id));
   }
-  rows.append(statRow("Existing skills cannot finish", unsolved, total, "extra"));
-  rows.append(statRow("Not stored", notStored, total, ""));
+  rows.append(statRow("Existing skills cannot finish", unsolved, total, "extra", "unsolved_by_skills"));
+  rows.append(statRow("Not stored", notStored, total, "", "not_stored"));
   rows.append(statRow("Total", total, total, "total"));
   table.append(rows);
   body.append(table);
@@ -454,6 +481,124 @@ function renderStats() {
 async function refreshStats() {
   state.stats = await api("/api/stats");
   renderStats();
+}
+
+async function loadStatistics() {
+  try {
+    await refreshStats();
+  } catch (error) {
+    showStatsError(error.message);
+    return;
+  }
+  if (!state.statsClass) return;
+  try {
+    await refreshClassList();
+  } catch (error) {
+    showClassError(error.message);
+  }
+}
+
+function showClassError(message) {
+  const error = $("stats-list-error");
+  error.hidden = !message;
+  error.textContent = message || "";
+}
+
+function openClassList(id, label) {
+  if (state.statsClass && state.statsClass.id === id) {
+    closeClassList();
+    return;
+  }
+  state.statsClass = { id, label };
+  state.statsOffset = 0;
+  state.statsPuzzles = [];
+  state.statsTotal = 0;
+  $("stats-list-heading").textContent = label;
+  $("stats-list-meta").textContent = "";
+  $("stats-list-body").replaceChildren();
+  $("stats-list-pager").replaceChildren();
+  $("stats-list").hidden = false;
+  showClassError("");
+  renderStats();
+  refreshClassList()
+    .then(() => {
+      const section = $("stats-list");
+      if (!section.hidden) section.scrollIntoView({ block: "nearest" });
+    })
+    .catch((error) => showClassError(error.message));
+}
+
+function closeClassList() {
+  classRequest += 1;
+  state.statsClass = null;
+  state.statsPuzzles = [];
+  state.statsTotal = 0;
+  state.statsOffset = 0;
+  $("stats-list").hidden = true;
+  showClassError("");
+  renderStats();
+}
+
+async function refreshClassList() {
+  const request = ++classRequest;
+  const klass = state.statsClass;
+  const section = $("stats-list");
+  if (!klass) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  $("stats-list-heading").textContent = klass.label;
+  showClassError("");
+  const params = new URLSearchParams();
+  params.set("classification", klass.id);
+  params.set("limit", String(CLASS_PAGE));
+  params.set("offset", String(state.statsOffset));
+  const data = await api(`/api/puzzles?${params.toString()}`);
+  if (request !== classRequest) return;
+  if (!state.statsClass || state.statsClass.id !== klass.id) return;
+  state.statsPuzzles = data.puzzles || [];
+  state.statsTotal = Number(data.total) || 0;
+  state.statsLimit = data.limit || CLASS_PAGE;
+  state.statsOffset = Number(data.offset) || 0;
+  const count = state.statsTotal;
+  $("stats-list-meta").textContent =
+    count === 1 ? "Newest first · 1 puzzle" : `Newest first · ${count} puzzles`;
+  renderClassCards();
+  renderClassPager();
+}
+
+function renderClassCards() {
+  const body = $("stats-list-body");
+  body.replaceChildren();
+  if (state.statsPuzzles.length === 0) {
+    const message =
+      state.statsTotal === 0 ? "No puzzles in this class." : "No puzzles on this page.";
+    body.append(el("p", { class: "empty" }, [message]));
+    return;
+  }
+  for (const puzzle of state.statsPuzzles) body.append(puzzleCard(puzzle));
+}
+
+function renderClassPager() {
+  const pager = $("stats-list-pager");
+  pager.replaceChildren();
+  const from = state.statsTotal === 0 ? 0 : state.statsOffset + 1;
+  const to = Math.min(state.statsOffset + state.statsPuzzles.length, state.statsTotal);
+  pager.append(el("p", null, [`${from}–${to} of ${state.statsTotal}`]));
+  const prev = el("button", { type: "button" }, ["Previous"]);
+  prev.disabled = state.statsOffset <= 0;
+  prev.addEventListener("click", () => {
+    state.statsOffset = Math.max(0, state.statsOffset - state.statsLimit);
+    refreshClassList().catch((error) => showClassError(error.message));
+  });
+  const next = el("button", { type: "button" }, ["Next"]);
+  next.disabled = state.statsOffset + state.statsLimit >= state.statsTotal;
+  next.addEventListener("click", () => {
+    state.statsOffset += state.statsLimit;
+    refreshClassList().catch((error) => showClassError(error.message));
+  });
+  pager.append(prev, next);
 }
 
 async function refreshList() {
@@ -481,31 +626,33 @@ function renderList() {
     list.append(el("p", { class: "empty" }, [message]));
     return;
   }
-  for (const puzzle of state.puzzles) {
-    const selected =
-      puzzle.puzzle_id === state.selectedId ||
-      (state.selectedId &&
-        state.selectedId.length < 64 &&
-        puzzle.puzzle_id.startsWith(state.selectedId));
-    const card = el("button", {
-      type: "button",
-      class: selected ? "card selected" : "card",
-    });
-    card.append(drawBoard(lineDigits(puzzle.givens), { mini: true, label: "Givens preview" }));
-    const text = el("span", null, []);
-    text.append(el("h3", null, [puzzle.puzzle_id.slice(0, 12)]));
-    const steps =
-      puzzle.step_count > 0
-        ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
-        : "No steps";
-    text.append(el("p", null, [`${puzzle.clue_count} clues · ${formatTime(puzzle.created_at)}`]));
-    text.append(el("p", null, [`Skills: ${formatSkillList(puzzle.skills_used)}`]));
-    text.append(el("p", null, [`How solved: ${formatSolvability(puzzle.solvability)}`]));
-    text.append(el("p", null, [`Technique: ${skillName(puzzle.hardest_technique)} · ${steps}`]));
-    card.append(text);
-    card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
-    list.append(card);
-  }
+  for (const puzzle of state.puzzles) list.append(puzzleCard(puzzle));
+}
+
+function puzzleCard(puzzle) {
+  const selected =
+    puzzle.puzzle_id === state.selectedId ||
+    (state.selectedId &&
+      state.selectedId.length < 64 &&
+      puzzle.puzzle_id.startsWith(state.selectedId));
+  const card = el("button", {
+    type: "button",
+    class: selected ? "card selected" : "card",
+  });
+  card.append(drawBoard(lineDigits(puzzle.givens), { mini: true, label: "Givens preview" }));
+  const text = el("span", null, []);
+  text.append(el("h3", null, [puzzle.puzzle_id.slice(0, 12)]));
+  const steps =
+    puzzle.step_count > 0
+      ? `${puzzle.step_count} step${puzzle.step_count === 1 ? "" : "s"}`
+      : "No steps";
+  text.append(el("p", null, [`${puzzle.clue_count} clues · ${formatTime(puzzle.created_at)}`]));
+  text.append(el("p", null, [`Skills: ${formatSkillList(puzzle.skills_used)}`]));
+  text.append(el("p", null, [`How solved: ${formatSolvability(puzzle.solvability)}`]));
+  text.append(el("p", null, [`Technique: ${skillName(puzzle.hardest_technique)} · ${steps}`]));
+  card.append(text);
+  card.addEventListener("click", () => openPuzzle(puzzle.puzzle_id));
+  return card;
 }
 
 function renderPager() {
@@ -1015,11 +1162,7 @@ async function poll() {
       await refreshList();
     }
     if (state.page === "statistics" && (bankChanged || rescanMoved)) {
-      try {
-        await refreshStats();
-      } catch (error) {
-        showStatsError(error.message);
-      }
+      await loadStatistics();
     }
     if (rescanMoved && openId && /^[0-9a-f]{4,64}$/.test(openId) && state.selectedId === openId) {
       await loadDetail(openId);
@@ -1034,9 +1177,8 @@ async function poll() {
 function bindEvents() {
   $("tab-puzzles").addEventListener("click", () => showPage("puzzles"));
   $("tab-stats").addEventListener("click", () => showPage("statistics"));
-  $("stats-refresh").addEventListener("click", () => {
-    refreshStats().catch((error) => showStatsError(error.message));
-  });
+  $("stats-refresh").addEventListener("click", () => loadStatistics());
+  $("stats-list-close").addEventListener("click", () => closeClassList());
   startButton.addEventListener("click", () => startGeneration());
   stopButton.addEventListener("click", () => stopGeneration());
   $("rescan-start").addEventListener("click", () => {

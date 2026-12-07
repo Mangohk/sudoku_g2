@@ -306,6 +306,37 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   color: var(--ink);
 }
 
+.stat-table tr.open th,
+.stat-table tr.open td {
+  background: #e7f3ef;
+}
+
+.stat-table button.list {
+  padding: 0.15rem 0.55rem;
+  font-size: 0.82rem;
+  color: var(--ink);
+}
+
+.stat-table .list-cell {
+  width: 4.5rem;
+  text-align: right;
+}
+
+#stats-list {
+  margin-top: 1.2rem;
+  border-top: 2px solid var(--line);
+  padding-top: 0.9rem;
+}
+
+#stats-list h3 { margin: 0; }
+
+#stats-list-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 0.8rem;
+}
+
 .stack > .card-block { margin-top: 0; margin-bottom: 1rem; }
 #detail { margin-top: 0; }
 

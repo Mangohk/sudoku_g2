@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sudoku Generator 2</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css?v=20261207a">
+  <link rel="stylesheet" href="/style.css?v=20261207b">
   <script>
     (function () {
       var hash = location.hash || "";
@@ -189,13 +189,23 @@
         <h2 id="stats-heading">Statistics</h2>
         <button type="button" id="stats-refresh">Refresh</button>
       </div>
-      <p class="hint">Each puzzle is in one row. A puzzle the 32 game skills finish is counted under its hardest technique, in catalog order. A puzzle they do not finish is counted only as Existing skills cannot finish, even when earlier steps used a game skill. Not stored is anything else, including a puzzle with no solvability yet. Those rows add up to the bank.</p>
+      <p class="hint">Each puzzle is in one row. A puzzle the 32 game skills finish is counted under its hardest technique, in catalog order. A puzzle they do not finish is counted only as Existing skills cannot finish, even when earlier steps used a game skill. Not stored is anything else, including a puzzle with no solvability yet. Those rows add up to the bank. List on a row shows puzzles in that class, up to 100 at a time, newest first.</p>
       <p id="stats-summary"></p>
       <p id="stats-error" class="error" hidden></p>
       <div id="stats-body"></div>
+      <section id="stats-list" hidden aria-labelledby="stats-list-heading">
+        <div class="pane-head">
+          <h3 id="stats-list-heading">Puzzles</h3>
+          <button type="button" id="stats-list-close">Close</button>
+        </div>
+        <p id="stats-list-meta"></p>
+        <p id="stats-list-error" class="error" hidden></p>
+        <div id="stats-list-body"></div>
+        <div id="stats-list-pager" class="pager"></div>
+      </section>
     </section>
   </main>
-  <script src="/app.js?v=20261207a"></script>
+  <script src="/app.js?v=20261207b"></script>
   <noscript>This page needs JavaScript to talk to the local API.</noscript>
 </body>
 </html>
