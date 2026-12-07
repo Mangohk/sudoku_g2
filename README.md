@@ -85,9 +85,20 @@ solvability yet, or a game puzzle with no catalog hardest skill. The rows add
 up to the bank. Opening the tab loads the counts again, and they update after
 a generate or rescan changes the bank.
 
+**List** on a statistics row opens the puzzles in that class. A game-skill row
+is puzzles with game solvability and that hardest technique. Existing skills
+cannot finish is `engine_only`. Not stored is the same residual as the count.
+The list uses `GET /api/puzzles` with `classification` set to the skill id,
+`unsolved_by_skills`, or `not_stored`. Each request is one page of at most 100
+puzzles, newest first. Previous and Next move through a larger class. A row
+whose count is 0 still opens, and the list says there are no puzzles in that
+class. Choosing a card opens that puzzle on the Puzzles tab. Step totals are
+read only for the puzzles on the page.
+
 The puzzle list is newest first. Each request returns one page, 24 puzzles by
 default and at most 100. The page query does not count steps for the rest of
-the bank. Each card shows a short id. Open by id accepts
+the bank. `classification` selects one statistics class on that same list.
+Each card shows a short id. Open by id accepts
 that short id or the full id; a bad id, a prefix that matches nothing, and a
 prefix that matches several puzzles each get a clear message.
 

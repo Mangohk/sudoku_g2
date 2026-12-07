@@ -224,6 +224,7 @@ struct ListParams {
     skills_used: Option<String>,
     solvability: Option<String>,
     hardest_technique: Option<String>,
+    classification: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
 }
@@ -991,6 +992,7 @@ fn puzzle_query(params: &ListParams) -> Result<PuzzleQuery, String> {
         skills_used: text_filter(params.skills_used.as_deref()),
         solvability: solvability_filter(params.solvability.as_deref())?,
         hardest_technique: text_filter(params.hardest_technique.as_deref()),
+        classification: parse_classification(params.classification.as_deref())?,
         limit: params.limit.unwrap_or(0),
         offset: params.offset.unwrap_or(0),
     })
@@ -1113,6 +1115,16 @@ fn is_timestamp(value: &str) -> bool {
     hour <= 23 && minute <= 59 && second <= 59
 }
 
+fn parse_classification(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    match crate::bank::canonical_classification(text) {
+        Some(class) => Ok(Some(class.to_string())),
+        None => Err(crate::bank::CLASSIFICATION_ERROR.into()),
+    }
+}
+
 fn text_filter(value: Option<&str>) -> FieldFilter {
     match value.map(str::trim).filter(|text| !text.is_empty()) {
         None | Some("any") => FieldFilter::Any,
@@ -1222,6 +1234,19 @@ mod tests {
                 tech.id
             );
         }
+    }
+
+    #[test]
+    fn statistics_lists_one_class_from_the_puzzle_api() {
+        let html = include_str!("../web/index.html");
+        let js = include_str!("../web/app.js");
+        assert!(html.contains("id=\"stats-list\""));
+        assert!(js.contains("params.set(\"classification\""));
+        assert!(js.contains("CLASS_PAGE = 100"));
+        assert!(js.contains("No puzzles in this class."));
+        assert!(js.contains("unsolved_by_skills"));
+        assert!(js.contains("not_stored"));
+        assert!(!js.contains("classification=dlx_csp"));
     }
 
     #[test]

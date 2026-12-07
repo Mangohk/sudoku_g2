@@ -855,6 +855,150 @@ async fn stats_api_keeps_engine_only_out_of_skill_buckets() {
     cleanup(&path);
 }
 
+#[tokio::test]
+async fn stats_class_list_reuses_puzzle_pages() {
+    let path = temp_db("class-list");
+    let mut bank = Bank::open(&path).unwrap();
+    let mut ids = Vec::new();
+    for seed in [11_u64, 22, 33, 44, 55, 66] {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let puzzle = generate_one(
+            &mut rng,
+            &GenerateOptions {
+                target_clues: Some(81),
+            },
+        )
+        .unwrap();
+        ids.push(stored_id(bank.insert_puzzle(&puzzle).unwrap()));
+    }
+    bank.insert_step(&ids[0], &sample_step()).unwrap();
+    drop(bank);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let rows = [
+        (
+            &ids[0],
+            "2024-06-01T00:00:00Z",
+            Some("game"),
+            Some("naked_single"),
+        ),
+        (
+            &ids[1],
+            "2024-06-02T00:00:00Z",
+            Some("game"),
+            Some("xy_chain"),
+        ),
+        (
+            &ids[2],
+            "2024-06-03T00:00:00Z",
+            Some("engine_only"),
+            Some("naked_single"),
+        ),
+        (
+            &ids[3],
+            "2024-06-04T00:00:00Z",
+            Some("engine_only"),
+            Some("dlx_csp"),
+        ),
+        (&ids[4], "2024-06-05T00:00:00Z", Some("game"), None),
+        (
+            &ids[5],
+            "2024-06-06T00:00:00Z",
+            Some("appendix"),
+            Some("naked_single"),
+        ),
+    ];
+    for (id, created, solvability, technique) in rows {
+        conn.execute(
+            "UPDATE puzzles
+             SET created_at = ?2, solvability = ?3, hardest_technique = ?4
+             WHERE puzzle_id = ?1",
+            params![id, created, solvability, technique],
+        )
+        .unwrap();
+    }
+    conn.execute("DELETE FROM schema_meta WHERE key = 'puzzle_stats'", [])
+        .unwrap();
+    drop(conn);
+
+    let server = server(&path);
+    let (status, naked) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?classification=naked_single&limit=500",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{naked}");
+    assert_eq!(naked["limit"], 100);
+    assert_eq!(naked["total"], 1);
+    assert_eq!(naked["puzzles"].as_array().unwrap().len(), 1);
+    assert_eq!(naked["puzzles"][0]["puzzle_id"], ids[0]);
+    assert_eq!(naked["puzzles"][0]["step_count"], 1);
+    assert_eq!(naked["puzzles"][0]["solvability"], "game");
+
+    let (status, unsolved) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?classification=unsolved_by_skills&limit=1&offset=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unsolved}");
+    assert_eq!(unsolved["total"], 2);
+    assert_eq!(unsolved["limit"], 1);
+    assert_eq!(unsolved["puzzles"].as_array().unwrap().len(), 1);
+    assert_eq!(unsolved["puzzles"][0]["puzzle_id"], ids[3]);
+    let (status, older) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?classification=unsolved_by_skills&limit=1&offset=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{older}");
+    assert_eq!(older["puzzles"][0]["puzzle_id"], ids[2]);
+
+    let (status, missing) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?classification=not_stored&limit=100",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert_eq!(missing["total"], 2);
+    assert_eq!(missing["limit"], 100);
+    let stored_ids = missing["puzzles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["puzzle_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(stored_ids, vec![ids[5].as_str(), ids[4].as_str()]);
+
+    let (status, empty) = call_json(
+        &server,
+        "GET",
+        "/api/puzzles?classification=full_house&limit=100",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["puzzles"].as_array().unwrap().len(), 0);
+
+    let (status, rejected) =
+        call_json(&server, "GET", "/api/puzzles?classification=dlx_csp", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("classification"));
+
+    drop(server);
+    cleanup(&path);
+}
+
 fn wait_for_url(
     rx: &mpsc::Receiver<String>,
     child: &mut Child,

@@ -71,6 +71,10 @@ pub struct PuzzleQuery {
     pub skills_used: FieldFilter,
     pub solvability: FieldFilter,
     pub hardest_technique: FieldFilter,
+    /// Statistics bucket. `None` leaves the list unfiltered by class.
+    /// A game skill id is `solvability = game` with that hardest technique.
+    /// `unsolved_by_skills` is `engine_only`. `not_stored` is every other row.
+    pub classification: Option<String>,
     pub limit: u32,
     pub offset: u32,
 }
@@ -85,6 +89,7 @@ impl Default for PuzzleQuery {
             skills_used: FieldFilter::Any,
             solvability: FieldFilter::Any,
             hardest_technique: FieldFilter::Any,
+            classification: None,
             limit: DEFAULT_PAGE,
             offset: 0,
         }
@@ -354,6 +359,13 @@ impl Bank {
     /// is a short walk of `idx_puzzles_created_at`. Step totals are read
     /// afterwards, and only for the rows on this page. The pager total is a
     /// separate `COUNT(*)` on `puzzles`.
+    ///
+    /// [`PuzzleQuery::classification`] uses the same buckets as
+    /// [`Self::technique_stats`]: a catalog skill is game solvability with that
+    /// hardest technique, `unsolved_by_skills` is `engine_only`, and
+    /// `not_stored` is every other row. The class predicate is applied in SQL
+    /// before `LIMIT`. It does not walk the bank in Rust and it does not count
+    /// steps for the class.
     pub fn list_puzzles(&self, query: &PuzzleQuery) -> Result<PuzzlePage, Error> {
         if query.clue_min > query.clue_max || query.clue_max > 81 {
             return Err(Error::InvalidQuery(
@@ -365,7 +377,7 @@ impl Bank {
         } else {
             query.limit.min(MAX_PAGE)
         };
-        let (where_clause, args) = puzzle_where(query);
+        let (where_clause, args) = puzzle_where(query)?;
         let total: i64 = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM puzzles{where_clause}"),
             params_from_iter(args.iter()),
@@ -723,10 +735,7 @@ impl Bank {
         if self.stats_ready()? {
             return Ok(());
         }
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            TransactionBehavior::Immediate,
-        )?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if stats_ready_on(&tx)? {
             tx.commit()?;
             return Ok(());
@@ -903,7 +912,7 @@ const STATS_NOT_STORED: &str = "not_stored";
 /// SQLite still picks `idx_puzzles_clue_count` and then sorts. The same is
 /// true of `(:param IS NULL OR column ...)` predicates: the planner cannot
 /// see that the bound value makes them vacuous.
-fn puzzle_where(query: &PuzzleQuery) -> (String, Vec<Value>) {
+fn puzzle_where(query: &PuzzleQuery) -> Result<(String, Vec<Value>), Error> {
     let mut preds = Vec::new();
     let mut args = Vec::new();
     if query.clue_min > 0 || query.clue_max < 81 {
@@ -927,10 +936,58 @@ fn puzzle_where(query: &PuzzleQuery) -> (String, Vec<Value>) {
         "hardest_technique",
         &query.hardest_technique,
     );
+    if let Some(class) = &query.classification {
+        let class = canonical_classification(class)
+            .ok_or_else(|| Error::InvalidQuery(CLASSIFICATION_ERROR.into()))?;
+        push_classification(&mut preds, &mut args, class);
+    }
     if preds.is_empty() {
-        (String::new(), args)
+        Ok((String::new(), args))
     } else {
-        (format!(" WHERE {}", preds.join(" AND ")), args)
+        Ok((format!(" WHERE {}", preds.join(" AND ")), args))
+    }
+}
+
+/// Same bucket names the statistics table uses. A game skill id must match the
+/// catalog exactly after trimming. `dlx_csp` is not a class.
+pub(crate) fn canonical_classification(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value == STATS_UNSOLVED {
+        return Some(STATS_UNSOLVED);
+    }
+    if value == STATS_NOT_STORED {
+        return Some(STATS_NOT_STORED);
+    }
+    crate::catalog::GAME
+        .iter()
+        .find(|tech| tech.id == value)
+        .map(|tech| tech.id)
+}
+
+pub(crate) const CLASSIFICATION_ERROR: &str =
+    "classification must be a game skill, unsolved_by_skills, or not_stored";
+
+fn push_classification(preds: &mut Vec<String>, args: &mut Vec<Value>, class: &str) {
+    match class {
+        STATS_UNSOLVED => preds.push("solvability = 'engine_only'".to_string()),
+        STATS_NOT_STORED => {
+            let marks = vec!["?"; crate::catalog::GAME.len()].join(", ");
+            preds.push(format!(
+                "(solvability IS NULL \
+                 OR solvability = 'appendix' \
+                 OR (solvability = 'game' AND (hardest_technique IS NULL \
+                     OR hardest_technique NOT IN ({marks}))) \
+                 OR (solvability IS NOT NULL \
+                     AND solvability NOT IN ('game', 'appendix', 'engine_only')))"
+            ));
+            for tech in crate::catalog::GAME {
+                args.push(Value::Text(tech.id.to_string()));
+            }
+        }
+        skill => {
+            preds.push("solvability = 'game' AND hardest_technique = ?".to_string());
+            args.push(Value::Text(skill.to_string()));
+        }
     }
 }
 
@@ -1576,7 +1633,7 @@ mod tests {
             ids.push(puzzle_id);
         }
         // Newest first: ids[4], ids[3], ids[2], ids[1], ids[0].
-        let (clause, args) = puzzle_where(&PuzzleQuery::default());
+        let (clause, args) = puzzle_where(&PuzzleQuery::default()).unwrap();
         assert!(clause.is_empty(), "{clause}");
         let plan = explain_page(bank.connection(), &clause, &args);
         assert!(
@@ -1630,7 +1687,7 @@ mod tests {
         clues.clue_max = 80;
         clues.limit = 1;
         clues.offset = 1;
-        let (clue_clause, clue_args) = puzzle_where(&clues);
+        let (clue_clause, clue_args) = puzzle_where(&clues).unwrap();
         assert!(clue_clause.contains("clue_count"), "{clue_clause}");
         assert!(!list_page_sql(&clue_clause)
             .to_ascii_lowercase()
@@ -1658,6 +1715,223 @@ mod tests {
 
         drop(bank);
         cleanup(&path);
+    }
+
+    #[test]
+    fn list_classification_matches_stats_buckets_and_stays_on_one_page() {
+        let path = temp_db("class-list");
+        let mut bank = Bank::open(&path).unwrap();
+        let mut ids = Vec::new();
+        for seed in [31_u64, 32, 33, 34, 35, 36, 37, 38, 39, 40] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let solution = fill_grid(&mut rng).unwrap();
+            let InsertResult::Stored { puzzle_id, .. } = bank
+                .insert_puzzle(&Puzzle {
+                    givens: solution,
+                    solution,
+                })
+                .unwrap()
+            else {
+                panic!("seed {seed} was already stored");
+            };
+            ids.push(puzzle_id);
+        }
+        let game_naked = &ids[0];
+        let game_chain = &ids[1];
+        let engine_naked = &ids[2];
+        let engine_dlx = &ids[3];
+        let game_blank = &ids[4];
+        let game_dlx = &ids[5];
+        let plain = &ids[6];
+        let appendix_naked = &ids[7];
+        let engine_blank = &ids[8];
+        let game_empty = &ids[9];
+        bank.insert_step(game_naked, &listed_step()).unwrap();
+        let rows: [(&str, &str, Option<&str>, Option<&str>); 10] = [
+            (
+                game_naked,
+                "2024-01-02T00:00:00Z",
+                Some("game"),
+                Some("naked_single"),
+            ),
+            (
+                game_chain,
+                "2024-01-03T00:00:00Z",
+                Some("game"),
+                Some("xy_chain"),
+            ),
+            (
+                engine_naked,
+                "2024-01-04T00:00:00Z",
+                Some("engine_only"),
+                Some("naked_single"),
+            ),
+            (
+                engine_dlx,
+                "2024-01-05T00:00:00Z",
+                Some("engine_only"),
+                Some("dlx_csp"),
+            ),
+            (game_blank, "2024-01-06T00:00:00Z", Some("game"), None),
+            (
+                game_dlx,
+                "2024-01-07T00:00:00Z",
+                Some("game"),
+                Some("dlx_csp"),
+            ),
+            (plain, "2024-01-01T00:00:00Z", None, None),
+            (
+                appendix_naked,
+                "2024-01-08T00:00:00Z",
+                Some("appendix"),
+                Some("naked_single"),
+            ),
+            (
+                engine_blank,
+                "2024-01-09T00:00:00Z",
+                Some("engine_only"),
+                None,
+            ),
+            (game_empty, "2024-01-10T00:00:00Z", Some("game"), Some("")),
+        ];
+        for (id, created, solvability, hardest) in rows {
+            bank.connection()
+                .execute(
+                    "UPDATE puzzles
+                     SET created_at = ?2, solvability = ?3, hardest_technique = ?4
+                     WHERE puzzle_id = ?1",
+                    params![id, created, solvability, hardest],
+                )
+                .unwrap();
+        }
+        bank.connection()
+            .execute("DELETE FROM schema_meta WHERE key = 'puzzle_stats'", [])
+            .unwrap();
+        drop(bank);
+        let bank = Bank::open(&path).unwrap();
+        let stats = bank.technique_stats().unwrap();
+        assert_eq!(skill_count(&stats, "naked_single"), 1);
+        assert_eq!(skill_count(&stats, "xy_chain"), 1);
+        assert_eq!(skill_count(&stats, "full_house"), 0);
+        assert_eq!(stats.unsolved_by_skills, 3);
+        assert_eq!(stats.not_stored, 5);
+        assert_eq!(stats.total, 10);
+
+        let mut listed = 0_i64;
+        for tech in crate::catalog::GAME {
+            let page = list_class(&bank, tech.id, 100, 0);
+            listed += page.total;
+            assert_eq!(page.total, skill_count(&stats, tech.id));
+            assert_eq!(page.puzzles.len() as i64, page.total);
+            if tech.id == "naked_single" {
+                assert_eq!(page.puzzles[0].puzzle_id, *game_naked);
+                assert_eq!(page.puzzles[0].step_count, 1);
+                assert!(page
+                    .puzzles
+                    .iter()
+                    .all(|row| row.puzzle_id != *engine_naked));
+                assert!(page
+                    .puzzles
+                    .iter()
+                    .all(|row| row.puzzle_id != *appendix_naked));
+            }
+            if tech.id == "full_house" {
+                assert!(page.puzzles.is_empty());
+            }
+        }
+        let unsolved = list_class(&bank, "unsolved_by_skills", 100, 0);
+        assert_eq!(unsolved.total, stats.unsolved_by_skills);
+        assert_eq!(
+            unsolved
+                .puzzles
+                .iter()
+                .map(|row| row.puzzle_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                engine_blank.as_str(),
+                engine_dlx.as_str(),
+                engine_naked.as_str()
+            ]
+        );
+        assert!(unsolved.puzzles.iter().all(|row| row.step_count == 0));
+        listed += unsolved.total;
+
+        let not_stored = list_class(&bank, "not_stored", 100, 0);
+        assert_eq!(not_stored.total, stats.not_stored);
+        assert_eq!(
+            not_stored
+                .puzzles
+                .iter()
+                .map(|row| row.puzzle_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                game_empty.as_str(),
+                appendix_naked.as_str(),
+                game_dlx.as_str(),
+                game_blank.as_str(),
+                plain.as_str(),
+            ]
+        );
+        listed += not_stored.total;
+        assert_eq!(listed, stats.total);
+
+        let mut wide = class_query("naked_single");
+        wide.limit = 500;
+        assert_eq!(bank.list_puzzles(&wide).unwrap().limit, 100);
+
+        let first = list_class(&bank, "unsolved_by_skills", 1, 0);
+        assert_eq!(first.limit, 1);
+        assert_eq!(first.total, 3);
+        assert_eq!(first.puzzles.len(), 1);
+        assert_eq!(first.puzzles[0].puzzle_id, *engine_blank);
+        let second = list_class(&bank, "unsolved_by_skills", 1, 1);
+        assert_eq!(second.offset, 1);
+        assert_eq!(second.puzzles.len(), 1);
+        assert_eq!(second.puzzles[0].puzzle_id, *engine_dlx);
+
+        let (clause, args) = puzzle_where(&class_query("not_stored")).unwrap();
+        assert!(!clause.to_ascii_lowercase().contains("steps"), "{clause}");
+        assert!(!list_page_sql(&clause)
+            .to_ascii_lowercase()
+            .contains("steps"));
+        let plan = explain_page(bank.connection(), &clause, &args);
+        assert!(
+            !plan.to_ascii_lowercase().contains("steps"),
+            "a class page must not count steps before LIMIT:\n{plan}"
+        );
+        let (skill_clause, skill_args) = puzzle_where(&class_query("naked_single")).unwrap();
+        let skill_plan = explain_page(bank.connection(), &skill_clause, &skill_args);
+        assert!(
+            !skill_plan.to_ascii_lowercase().contains("steps"),
+            "a skill page must not count steps before LIMIT:\n{skill_plan}"
+        );
+
+        let mut unknown = class_query("dlx_csp");
+        assert!(matches!(
+            bank.list_puzzles(&unknown),
+            Err(Error::InvalidQuery(_))
+        ));
+        unknown.classification = Some("nope".into());
+        assert!(matches!(
+            bank.list_puzzles(&unknown),
+            Err(Error::InvalidQuery(_))
+        ));
+
+        drop(bank);
+        cleanup(&path);
+    }
+
+    fn class_query(classification: &str) -> PuzzleQuery {
+        let mut query = PuzzleQuery::default();
+        query.classification = Some(classification.to_string());
+        query
+    }
+
+    fn list_class(bank: &Bank, classification: &str, limit: u32, offset: u32) -> PuzzlePage {
+        let mut query = class_query(classification);
+        query.limit = limit;
+        query.offset = offset;
+        bank.list_puzzles(&query).unwrap()
     }
 
     #[test]
