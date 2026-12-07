@@ -319,7 +319,7 @@ function renderStatus() {
   if (!defaultsApplied) {
     cluesInput.value = status.clues;
     minimalInput.checked = Boolean(status.minimal);
-    if (status.run_limit) $("run-limit").value = status.run_limit;
+    if (Number.isInteger(status.run_limit)) $("run-limit").value = status.run_limit;
     defaultsApplied = true;
   }
   const busy = status.state === "running" || status.state === "stopping";
@@ -362,6 +362,9 @@ function activityText(status) {
   }
   if (status.state === "running" && status.activity === "storing") return "Writing the puzzle into the bank.";
   if (status.state === "running") {
+    if (status.run_limit === 0) {
+      return "Generating an attempt. This run continues until Stop.";
+    }
     return `Generating an attempt. This run stops after ${status.run_limit}.`;
   }
   if (status.stopped_by === "limit") {
@@ -822,12 +825,15 @@ async function startGeneration() {
     setNotice("Seed must be a whole number, or blank for a random one.", true);
     return;
   }
-  const limit = Number($("run-limit").value);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-    setNotice("This run must be a whole number from 1 to 1000.", true);
+  const rawLimit = String($("run-limit").value).trim();
+  if (!/^\d+$/.test(rawLimit)) {
+    setNotice(
+      "This run must be a whole number from 0 up. Use 0 to keep going until Stop.",
+      true,
+    );
     return;
   }
-  const payload = { clues, minimal: minimalInput.checked, limit };
+  const payload = { clues, minimal: minimalInput.checked, limit: rawLimit };
   if (seed !== "") payload.seed = seed;
   try {
     state.status = await api("/api/generate/start", {

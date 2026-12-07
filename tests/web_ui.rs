@@ -436,8 +436,12 @@ async fn start_stops_after_the_run_limit() {
     assert_eq!(running["state"], "running");
     assert_eq!(running["run_limit"], 2);
 
-    let stopped = wait_for(&server, |status| status["state"] == "stopped").await;
-    assert_eq!(stopped["stopped_by"], "limit");
+    // Wait for the cause itself. A very short run used to be observed as
+    // stopped while `stopped_by` was still "none".
+    let stopped = wait_for(&server, |status| {
+        status["state"] == "stopped" && status["stopped_by"] == "limit"
+    })
+    .await;
     assert_eq!(stopped["attempts"], 2);
     assert_eq!(stopped["errors"], 0);
     assert_eq!(
@@ -447,25 +451,84 @@ async fn start_stops_after_the_run_limit() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let (_, later) = call_json(&server, "GET", "/api/status", None).await;
     assert_eq!(later["state"], "stopped");
+    assert_eq!(later["stopped_by"], "limit");
     assert_eq!(later["attempts"], 2);
     assert_eq!(later["bank_count"], later["stored"]);
 
     let (status, missing_limit) =
         call_json(&server, "POST", "/api/generate/start", Some("{}")).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing_limit["state"], "running");
     assert_eq!(missing_limit["run_limit"], 10);
     let _ = call_json(&server, "POST", "/api/generate/stop", None).await;
-    wait_for(&server, |status| status["state"] == "stopped").await;
+    let default_stopped = wait_for(&server, |status| status["state"] == "stopped").await;
+    assert_eq!(default_stopped["stopped_by"], "requested");
 
-    let (status, zero) = call_json(
+    let (status, unlimited) = call_json(
         &server,
         "POST",
         "/api/generate/start",
-        Some(r#"{"limit":0}"#),
+        Some(r#"{"clues":81,"limit":0,"seed":11}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unlimited["state"], "running");
+    assert_eq!(unlimited["run_limit"], 0);
+    assert_eq!(unlimited["stopped_by"], "none");
+    let still_going = wait_for(&server, |status| {
+        status["state"] == "running" && status["attempts"].as_u64().unwrap_or(0) >= 2
+    })
+    .await;
+    assert_eq!(still_going["stopped_by"], "none");
+    assert_eq!(still_going["run_limit"], 0);
+    let (status, stopping) = call_json(&server, "POST", "/api/generate/stop", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stopping["state"] == "stopping" || stopping["state"] == "stopped");
+    let unlimited_stopped = wait_for(&server, |status| status["state"] == "stopped").await;
+    assert_eq!(unlimited_stopped["stopped_by"], "requested");
+    assert!(unlimited_stopped["attempts"].as_u64().unwrap() >= 2);
+    let unlimited_attempts = unlimited_stopped["attempts"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (_, unlimited_later) = call_json(&server, "GET", "/api/status", None).await;
+    assert_eq!(unlimited_later["state"], "stopped");
+    assert_eq!(unlimited_later["stopped_by"], "requested");
+    assert_eq!(unlimited_later["attempts"], unlimited_attempts);
+
+    let (status, wide) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"clues":81,"limit":1001,"seed":3}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(wide["state"], "running");
+    assert_eq!(wide["run_limit"], 1001);
+    let _ = call_json(&server, "POST", "/api/generate/stop", None).await;
+    let wide_stopped = wait_for(&server, |status| status["state"] == "stopped").await;
+    assert_eq!(wide_stopped["stopped_by"], "requested");
+    assert!(wide_stopped["attempts"].as_u64().unwrap() < 1001);
+
+    let (status, negative) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"limit":-1}"#),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(zero["error"].as_str().unwrap().contains("limit"));
+    let message = negative["error"].as_str().unwrap();
+    assert!(!message.contains("1000"), "{message}");
+    assert!(message.contains("0"), "{message}");
+    let (status, fraction) = call_json(
+        &server,
+        "POST",
+        "/api/generate/start",
+        Some(r#"{"limit":1.5}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!fraction["error"].as_str().unwrap().contains("1000"));
 
     drop(server);
     cleanup(&path);
