@@ -17,6 +17,8 @@ const state = {
   announcedStored: null,
   rescanUpdated: 0,
   fetchError: false,
+  page: "puzzles",
+  stats: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -377,6 +379,81 @@ function activityText(status) {
 async function refreshStatus() {
   state.status = await api("/api/status");
   renderStatus();
+}
+
+function showPage(page) {
+  state.page = page === "statistics" ? "statistics" : "puzzles";
+  const statistics = state.page === "statistics";
+  $("workspace").hidden = statistics;
+  $("stats-pane").hidden = !statistics;
+  $("tab-puzzles").setAttribute("aria-selected", statistics ? "false" : "true");
+  $("tab-stats").setAttribute("aria-selected", statistics ? "true" : "false");
+  if (statistics) {
+    refreshStats().catch((error) => showStatsError(error.message));
+  }
+}
+
+function showStatsError(message) {
+  const error = $("stats-error");
+  error.hidden = !message;
+  error.textContent = message || "";
+}
+
+function formatShare(count, total) {
+  if (!total) return "0%";
+  const value = Math.round((count / total) * 1000) / 10;
+  return Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
+}
+
+function statRow(label, count, total, kind) {
+  const classes = [];
+  if (kind) classes.push(kind);
+  if (count === 0 && kind !== "total") classes.push("zero");
+  return el("tr", { class: classes.join(" ") || null }, [
+    el("th", { scope: "row" }, [label]),
+    el("td", { class: "num" }, [String(count)]),
+    el("td", { class: "num" }, [formatShare(count, total)]),
+  ]);
+}
+
+function renderStats() {
+  const data = state.stats;
+  showStatsError("");
+  const body = $("stats-body");
+  body.replaceChildren();
+  if (!data) return;
+  const total = Number(data.total) || 0;
+  const techniques = Array.isArray(data.techniques) ? data.techniques : [];
+  const unsolved = Number(data.unsolved_by_skills) || 0;
+  const notStored = Number(data.not_stored) || 0;
+  $("stats-summary").textContent =
+    total === 1
+      ? "1 puzzle in the bank. Hardest technique, Existing skills cannot finish, and Not stored add up to that puzzle."
+      : `${total} puzzles in the bank. Hardest technique, Existing skills cannot finish, and Not stored add up to that total.`;
+  const table = el("table", { class: "stat-table" });
+  table.append(
+    el("thead", null, [
+      el("tr", null, [
+        el("th", { scope: "col" }, ["Hardest technique"]),
+        el("th", { scope: "col", class: "num" }, ["Puzzles"]),
+        el("th", { scope: "col", class: "num" }, ["Share"]),
+      ]),
+    ]),
+  );
+  const rows = el("tbody");
+  for (const row of techniques) {
+    rows.append(statRow(skillName(row.skill_id), Number(row.count) || 0, total, ""));
+  }
+  rows.append(statRow("Existing skills cannot finish", unsolved, total, "extra"));
+  rows.append(statRow("Not stored", notStored, total, ""));
+  rows.append(statRow("Total", total, total, "total"));
+  table.append(rows);
+  body.append(table);
+}
+
+async function refreshStats() {
+  state.stats = await api("/api/stats");
+  renderStats();
 }
 
 async function refreshList() {
@@ -933,12 +1010,16 @@ async function poll() {
     const rescan = await refreshRescan();
     state.rescanUpdated = rescan ? rescan.updated : 0;
     const rescanMoved = state.rescanUpdated !== before;
-    if (
-      state.status.bank_count !== previousBank ||
-      state.status.stored !== previousStored ||
-      rescanMoved
-    ) {
+    const bankChanged = state.status.bank_count !== previousBank;
+    if (bankChanged || state.status.stored !== previousStored || rescanMoved) {
       await refreshList();
+    }
+    if (state.page === "statistics" && (bankChanged || rescanMoved)) {
+      try {
+        await refreshStats();
+      } catch (error) {
+        showStatsError(error.message);
+      }
     }
     if (rescanMoved && openId && /^[0-9a-f]{4,64}$/.test(openId) && state.selectedId === openId) {
       await loadDetail(openId);
@@ -951,6 +1032,11 @@ async function poll() {
 }
 
 function bindEvents() {
+  $("tab-puzzles").addEventListener("click", () => showPage("puzzles"));
+  $("tab-stats").addEventListener("click", () => showPage("statistics"));
+  $("stats-refresh").addEventListener("click", () => {
+    refreshStats().catch((error) => showStatsError(error.message));
+  });
   startButton.addEventListener("click", () => startGeneration());
   stopButton.addEventListener("click", () => stopGeneration());
   $("rescan-start").addEventListener("click", () => {
@@ -1050,7 +1136,10 @@ function followHash() {
     return;
   }
   const id = puzzleIdFromHash();
-  if (id) loadDetail(id);
+  if (id) {
+    if (state.page !== "puzzles") showPage("puzzles");
+    loadDetail(id);
+  }
   else if (location.hash.startsWith("#/p/")) {
     showLookupProblem("That is not a puzzle id. Use the short id on a puzzle card, or the full id.");
   } else clearDetail();

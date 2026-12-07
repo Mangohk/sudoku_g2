@@ -785,6 +785,72 @@ fn cli_help_legacy_generate_and_serve_bind_loopback() {
     cleanup(&path);
 }
 
+#[tokio::test]
+async fn stats_api_keeps_engine_only_out_of_skill_buckets() {
+    let path = temp_db("stats-api");
+    let mut bank = Bank::open(&path).unwrap();
+    let mut ids = Vec::new();
+    for seed in [11_u64, 22, 33, 44, 55] {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let puzzle = generate_one(
+            &mut rng,
+            &GenerateOptions {
+                target_clues: Some(81),
+            },
+        )
+        .unwrap();
+        ids.push(stored_id(bank.insert_puzzle(&puzzle).unwrap()));
+    }
+    drop(bank);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let rows = [
+        (&ids[0], "game", Some("naked_single")),
+        (&ids[1], "game", Some("xy_chain")),
+        (&ids[2], "engine_only", Some("naked_single")),
+        (&ids[3], "engine_only", Some("dlx_csp")),
+    ];
+    for (id, solvability, technique) in rows {
+        conn.execute(
+            "UPDATE puzzles SET solvability = ?2, hardest_technique = ?3 WHERE puzzle_id = ?1",
+            params![id, solvability, technique],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let server = server(&path);
+    let (status, stats) = call_json(&server, "GET", "/api/stats", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total"], 5);
+    let techniques = stats["techniques"].as_array().expect("techniques");
+    assert_eq!(techniques.len(), 32);
+    assert_eq!(techniques[0]["skill_id"], "full_house");
+    assert_eq!(techniques.last().unwrap()["skill_id"], "xy_chain");
+    let count = |id: &str| {
+        techniques
+            .iter()
+            .find(|row| row["skill_id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"))["count"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(count("naked_single"), 1);
+    assert_eq!(count("xy_chain"), 1);
+    assert_eq!(count("full_house"), 0);
+    assert!(techniques.iter().all(|row| row["skill_id"] != "dlx_csp"));
+    assert_eq!(stats["unsolved_by_skills"], 2);
+    assert_eq!(stats["not_stored"], 1);
+    let summed = techniques
+        .iter()
+        .map(|row| row["count"].as_i64().unwrap())
+        .sum::<i64>()
+        + stats["unsolved_by_skills"].as_i64().unwrap()
+        + stats["not_stored"].as_i64().unwrap();
+    assert_eq!(summed, stats["total"].as_i64().unwrap());
+    drop(server);
+    cleanup(&path);
+}
+
 fn wait_for_url(
     rx: &mpsc::Receiver<String>,
     child: &mut Child,

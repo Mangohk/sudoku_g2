@@ -69,6 +69,16 @@ cargo run -- --count 5 --seed 42
 cargo run -- generate --count 5 --seed 42 --minimal
 ```
 
+The page has two tabs. **Puzzles** is the generator, rescan, filters, and list.
+**Statistics** counts every puzzle in the current database once. A puzzle the
+32 game skills finish is counted under its hardest technique, in catalog
+order, including skills with a count of 0. A puzzle they do not finish
+(`solvability` `engine_only`) is counted only as Existing skills cannot
+finish, not also under a skill from the steps before dancing links.
+`dlx_csp` is not a hardest-technique row. Not stored is a puzzle with no
+solvability yet. The rows add up to the bank. Opening the tab loads the
+counts again, and they update after a generate or rescan changes the bank.
+
 The puzzle list is newest first. Each card shows a short id. Open by id accepts
 that short id or the full id; a bad id, a prefix that matches nothing, and a
 prefix that matches several puzzles each get a clear message.
@@ -95,6 +105,7 @@ The page talks to:
 - `POST /api/rescan/resume`
 - `GET /api/puzzles`
 - `GET /api/puzzles/:id`
+- `GET /api/stats`
 
 ## Rescan
 

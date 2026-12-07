@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sudoku Generator 2</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css?v=20261203c">
+  <link rel="stylesheet" href="/style.css?v=20261207a">
   <script>
     (function () {
       var hash = location.hash || "";
@@ -32,7 +32,12 @@
       <p class="lede">Generate unique puzzles into the local bank, then open a puzzle to see its grid, stored solution, and any saved steps.</p>
     </div>
   </header>
-  <main class="wrap workspace">
+  <main class="wrap">
+    <div class="page-tabs" role="tablist" aria-label="Bank">
+      <button type="button" id="tab-puzzles" role="tab" aria-selected="true" aria-controls="workspace">Puzzles</button>
+      <button type="button" id="tab-stats" role="tab" aria-selected="false" aria-controls="stats-pane">Statistics</button>
+    </div>
+    <div id="workspace" class="workspace">
     <div class="stack" id="tools">
     <section id="control" class="card-block">
       <div class="control-head">
@@ -178,8 +183,19 @@
         <p id="detail-placeholder">Select a puzzle to see its givens, stored solution, and any solving steps.</p>
         <div id="detail-body" hidden></div>
     </section>
+    </div>
+    <section id="stats-pane" class="card-block" role="tabpanel" aria-labelledby="stats-heading" hidden>
+      <div class="pane-head">
+        <h2 id="stats-heading">Statistics</h2>
+        <button type="button" id="stats-refresh">Refresh</button>
+      </div>
+      <p class="hint">Each puzzle is in one row. A puzzle the 32 game skills finish is counted under its hardest technique, in catalog order. A puzzle they do not finish is counted only as Existing skills cannot finish, even when earlier steps used a game skill. Not stored is anything else, including a puzzle with no solvability yet. Those rows add up to the bank.</p>
+      <p id="stats-summary"></p>
+      <p id="stats-error" class="error" hidden></p>
+      <div id="stats-body"></div>
+    </section>
   </main>
-  <script src="/app.js?v=20261203c"></script>
+  <script src="/app.js?v=20261207a"></script>
   <noscript>This page needs JavaScript to talk to the local API.</noscript>
 </body>
 </html>

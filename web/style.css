@@ -239,6 +239,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .filter-actions { grid-column: 1 / -1; }
 
+.page-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 1rem;
+}
+
+.page-tabs button[aria-selected="true"] {
+  background: var(--teal);
+  color: #fff;
+  border-color: var(--teal);
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(20rem, 36rem) minmax(18rem, 1fr);
@@ -246,6 +259,51 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   align-items: start;
   margin-top: 1rem;
   margin-bottom: 2rem;
+}
+
+#stats-pane { margin-top: 1rem; margin-bottom: 2rem; }
+#stats-summary { margin: 0.7rem 0 0; }
+
+.stat-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 0.8rem;
+}
+
+.stat-table th,
+.stat-table td {
+  padding: 0.32rem 0.45rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  font-weight: 500;
+}
+
+.stat-table thead th {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.stat-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  width: 6.5rem;
+}
+
+.stat-table tr.zero { color: var(--muted); }
+
+.stat-table tr.extra th,
+.stat-table tr.extra td {
+  border-top: 2px solid var(--line);
+  font-weight: 650;
+}
+
+.stat-table tr.total th,
+.stat-table tr.total td {
+  border-bottom: 0;
+  border-top: 2px solid var(--ink);
+  font-weight: 700;
+  color: var(--ink);
 }
 
 .stack > .card-block { margin-top: 0; margin-bottom: 1rem; }
