@@ -65,7 +65,10 @@ enum RescanCommand {
 
 #[derive(Parser, Debug)]
 struct GenerateArgs {
-    /// How many puzzles to generate this run.
+    /// How many puzzles to attempt. No maximum. 0 attempts nothing.
+    ///
+    /// This is the one-shot batch size, not the web UI "This run" field.
+    /// On that page, 0 keeps generating until Stop.
     #[arg(short, long, default_value_t = 5)]
     count: u32,
 
@@ -444,6 +447,23 @@ mod cli_tests {
                 assert!(!serve_args.minimal);
             }
             CliCommand::Generate(_) | CliCommand::Rescan { .. } => panic!("expected serve"),
+        }
+    }
+
+    #[test]
+    fn generate_count_accepts_zero_and_values_above_1000() {
+        let zero =
+            Cli::try_parse_from(prepare_args(args(&["sudoku-generator", "--count", "0"]))).unwrap();
+        match zero.command {
+            CliCommand::Generate(generate_args) => assert_eq!(generate_args.count, 0),
+            CliCommand::Serve(_) | CliCommand::Rescan { .. } => panic!("expected generate"),
+        }
+        let wide =
+            Cli::try_parse_from(prepare_args(args(&["sudoku-generator", "--count", "1001"])))
+                .unwrap();
+        match wide.command {
+            CliCommand::Generate(generate_args) => assert_eq!(generate_args.count, 1001),
+            CliCommand::Serve(_) | CliCommand::Rescan { .. } => panic!("expected generate"),
         }
     }
 

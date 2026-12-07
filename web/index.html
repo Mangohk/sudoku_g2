@@ -53,7 +53,7 @@
           <input id="seed" type="text" inputmode="numeric" autocomplete="off" placeholder="random" title="Leave blank for a random seed. The same seed repeats the same puzzles.">
         </label>
         <label for="run-limit">This run
-          <input id="run-limit" type="number" min="1" max="1000" value="10" title="How many puzzles to attempt before this run stops. Stop still ends it sooner.">
+          <input id="run-limit" type="number" min="0" step="1" value="10" title="How many attempts this run makes. 0 keeps going until Stop. Stop still ends a numbered run sooner.">
         </label>
         <button type="button" id="start" class="primary">Start</button>
         <button type="button" id="stop" class="danger" disabled>Stop</button>
@@ -64,7 +64,7 @@
         <div><dt>Skipped</dt><dd id="stat-skipped">0</dd></div>
         <div><dt>In bank</dt><dd id="stat-bank">0</dd></div>
       </dl>
-      <p class="fine">Stops after this many attempts. Stop can end the run sooner.</p>
+      <p class="fine">Stops after this many attempts. 0 keeps going until Stop.</p>
       <p id="run-seed" class="fine"></p>
       <p id="database" class="fine"></p>
       <p id="last-error" class="error" hidden></p>

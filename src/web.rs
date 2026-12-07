@@ -37,10 +37,12 @@ use crate::{Error, InsertResult};
 pub const DEFAULT_PORT: u16 = 8876;
 
 /// Attempts one Start performs before it stops, when the request omits a limit.
+///
+/// A request that sends `0` does not use this default. Zero keeps generating
+/// until Stop.
 pub const DEFAULT_RUN_LIMIT: u32 = 10;
 
-/// Largest this-run limit the API accepts. A run is never unbounded.
-pub const MAX_RUN_LIMIT: u32 = 1000;
+const LIMIT_ERROR: &str = "limit must be a whole number from 0 up. Use 0 to keep going until Stop.";
 
 /// Hong Kong is UTC+8 all year, so a calendar day there starts at 16:00 the previous UTC day.
 const HK_OFFSET_HOURS: i64 = 8;
@@ -99,7 +101,8 @@ struct LiveStatus {
     clues: u8,
     minimal: bool,
     database: String,
-    run_limit: u32,
+    /// `0` keeps generating until Stop. Any other value is an attempt count.
+    run_limit: u64,
     stopped_by: StopCause,
 }
 
@@ -141,7 +144,8 @@ struct StatusResponse {
     clues: u8,
     minimal: bool,
     database: String,
-    run_limit: u32,
+    /// `0` means this run continues until Stop.
+    run_limit: u64,
     stopped_by: StopCause,
     bank_count: Option<i64>,
 }
@@ -176,7 +180,9 @@ enum Command {
 struct Job {
     target_clues: Option<u8>,
     seed: u64,
-    limit: u32,
+    /// `0` keeps generating until Stop. A positive value stops after that many
+    /// attempts (stored, skipped, or failed).
+    limit: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,7 +212,7 @@ struct StartRequest {
     clues: Option<u8>,
     minimal: Option<bool>,
     seed: Option<u64>,
-    limit: Option<u32>,
+    limit: Option<u64>,
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -265,6 +271,10 @@ impl Server {
             return Err(Error::InvalidQuery("clues must be from 0 to 81".into()));
         }
         let database = database.as_ref().to_path_buf();
+        // Create the schema before the worker and status readers open the file
+        // together. A fresh database used to fail that race on a very short
+        // run, which left the run stopped with `stopped_by` still "none".
+        let _prepared = Bank::open(&database)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
@@ -280,7 +290,7 @@ impl Server {
                 clues: defaults.clues,
                 minimal: defaults.minimal,
                 database: database.display().to_string(),
-                run_limit: DEFAULT_RUN_LIMIT,
+                run_limit: u64::from(DEFAULT_RUN_LIMIT),
                 stopped_by: StopCause::None,
             }),
         });
@@ -371,7 +381,7 @@ impl Server {
         }
         let minimal = request.minimal.unwrap_or(self.inner.defaults.minimal);
         let seed = request.seed.unwrap_or_else(random_seed);
-        let limit = request.limit.unwrap_or(DEFAULT_RUN_LIMIT);
+        let limit = request.limit.unwrap_or(u64::from(DEFAULT_RUN_LIMIT));
         let job = Job {
             target_clues: if minimal { None } else { Some(clues) },
             seed,
@@ -488,7 +498,7 @@ fn worker_loop(
                     break;
                 }
             }
-            Ok(Command::Stop) => finish_job(&shared, StopCause::Requested),
+            Ok(Command::Stop) => finish_job(&shared, &stop),
             Ok(Command::Shutdown) | Err(_) => break,
         }
     }
@@ -502,17 +512,18 @@ fn run_job(
     job: Job,
 ) -> JobEnd {
     if matches!(poll(rx, stop), PollCmd::Exit) {
-        finish_job(shared, StopCause::Requested);
+        finish_job(shared, stop);
         return JobEnd::Exit;
     }
     if stop.load(Ordering::SeqCst) {
-        finish_job(shared, StopCause::Requested);
+        finish_job(shared, stop);
         return JobEnd::Finished;
     }
-    let mut bank = match Bank::open(database) {
+    let mut bank = match open_bank(database) {
         Ok(bank) => bank,
         Err(err) => {
             fail_job(shared, err.to_string());
+            finish_job(shared, stop);
             return JobEnd::Finished;
         }
     };
@@ -520,29 +531,23 @@ fn run_job(
     let options = GenerateOptions {
         target_clues: job.target_clues,
     };
-    let mut cause = StopCause::Requested;
     loop {
         match poll(rx, stop) {
             PollCmd::Exit => {
-                finish_job(shared, StopCause::Requested);
+                finish_job(shared, stop);
                 return JobEnd::Exit;
             }
             PollCmd::Stop => break,
             PollCmd::Continue => {}
         }
-        if attempts_so_far(shared) >= u64::from(job.limit) {
-            cause = if stop.load(Ordering::SeqCst) {
-                StopCause::Requested
-            } else {
-                StopCause::Limit
-            };
+        if run_limit_reached(shared, job.limit) {
             break;
         }
         set_activity(shared, Activity::Generating);
         let generated = generate_one_cancellable(&mut rng, &options, stop);
         match poll(rx, stop) {
             PollCmd::Exit => {
-                finish_job(shared, StopCause::Requested);
+                finish_job(shared, stop);
                 return JobEnd::Exit;
             }
             PollCmd::Stop => break,
@@ -572,8 +577,26 @@ fn run_job(
             }
         }
     }
-    finish_job(shared, cause);
+    finish_job(shared, stop);
     JobEnd::Finished
+}
+
+/// Open the bank, retrying a lock that two connections can hit while the
+/// schema is still being created.
+fn open_bank(database: &Path) -> Result<Bank, Error> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match Bank::open(database) {
+            Ok(bank) => return Ok(bank),
+            Err(err) => {
+                last = Some(err);
+                if attempt + 1 < 5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last.expect("open was tried"))
 }
 
 fn poll(rx: &Receiver<Command>, stop: &AtomicBool) -> PollCmd {
@@ -593,24 +616,34 @@ fn poll(rx: &Receiver<Command>, stop: &AtomicBool) -> PollCmd {
     }
 }
 
-fn finish_job(shared: &Shared, cause: StopCause) {
+fn finish_job(shared: &Shared, stop: &AtomicBool) {
     let mut status = lock(&shared.status);
-    if status.state == RunState::Stopped {
+    // A later Stop must not wipe a cause already published for this run.
+    // `none` is only the value Start writes, so a stopped run that still
+    // says `none` has not published its cause yet.
+    if status.state == RunState::Stopped && status.stopped_by != StopCause::None {
         return;
     }
+    let user_stop = stop.load(Ordering::SeqCst);
+    let hit_limit = status.run_limit != 0 && status.attempts >= status.run_limit;
     status.state = RunState::Stopped;
     status.activity = Activity::Idle;
-    status.stopped_by = cause;
+    status.stopped_by = if user_stop {
+        StopCause::Requested
+    } else if hit_limit {
+        StopCause::Limit
+    } else {
+        StopCause::Requested
+    };
 }
 
-fn attempts_so_far(shared: &Shared) -> u64 {
-    lock(&shared.status).attempts
+/// `0` is not a limit. A positive run limit stops after that many attempts.
+fn run_limit_reached(shared: &Shared, limit: u64) -> bool {
+    limit != 0 && lock(&shared.status).attempts >= limit
 }
 
 fn fail_job(shared: &Shared, message: String) {
     let mut status = lock(&shared.status);
-    status.state = RunState::Stopped;
-    status.activity = Activity::Idle;
     status.errors += 1;
     status.last_error = Some(message);
 }
@@ -888,7 +921,7 @@ fn parse_start(bytes: &[u8]) -> Result<StartRequest, String> {
     };
     let limit = match object.get("limit") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(json_range(value, "limit", 1, u64::from(MAX_RUN_LIMIT))?),
+        Some(value) => Some(parse_limit(value)?),
     };
     Ok(StartRequest {
         clues,
@@ -898,13 +931,18 @@ fn parse_start(bytes: &[u8]) -> Result<StartRequest, String> {
     })
 }
 
-fn json_range(value: &serde_json::Value, name: &str, min: u64, max: u64) -> Result<u32, String> {
-    let number =
-        json_u64(value).map_err(|_| format!("{name} must be an integer from {min} to {max}"))?;
-    if !(min..=max).contains(&number) {
-        return Err(format!("{name} must be an integer from {min} to {max}"));
+fn parse_limit(value: &serde_json::Value) -> Result<u64, String> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64().ok_or_else(|| LIMIT_ERROR.to_string()),
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(LIMIT_ERROR.to_string());
+            }
+            text.parse::<u64>().map_err(|_| LIMIT_ERROR.to_string())
+        }
+        _ => Err(LIMIT_ERROR.to_string()),
     }
-    Ok(number as u32)
 }
 
 fn json_u8(value: &serde_json::Value, name: &str, max: u8) -> Result<u8, String> {
@@ -1125,12 +1163,36 @@ mod tests {
         assert_eq!(body.seed, Some(12));
         assert_eq!(body.limit, Some(10));
         assert!(parse_start(br#"{"clues":90}"#).is_err());
-        assert!(parse_start(br#"{"limit":0}"#).is_err());
-        assert!(parse_start(br#"{"limit":1001}"#).is_err());
+        assert_eq!(parse_start(br#"{"limit":0}"#).unwrap().limit, Some(0));
+        assert_eq!(parse_start(br#"{"limit":1001}"#).unwrap().limit, Some(1001));
+        assert_eq!(
+            parse_start(br#"{"limit":"50000"}"#).unwrap().limit,
+            Some(50_000)
+        );
+        let rejected = match parse_start(br#"{"limit":-1}"#) {
+            Err(message) => message,
+            Ok(_) => panic!("negative limit was accepted"),
+        };
+        assert!(!rejected.contains("1000"), "{rejected}");
+        assert!(rejected.contains("0"), "{rejected}");
+        assert!(parse_start(br#"{"limit":1.5}"#).is_err());
+        assert!(parse_start(br#"{"limit":"nope"}"#).is_err());
         assert!(parse_start(b"[]").is_err());
         let empty = parse_start(b"").unwrap();
         assert!(empty.seed.is_none());
         assert!(empty.limit.is_none());
+    }
+
+    #[test]
+    fn run_limit_copy_has_no_thousand_cap() {
+        let js = include_str!("../web/app.js");
+        let html = include_str!("../web/index.html");
+        assert!(!js.contains("1 to 1000"));
+        assert!(js.contains("Use 0 to keep going until Stop"));
+        assert!(js.contains("This run continues until Stop"));
+        assert!(!html.contains("max=\"1000\""));
+        assert!(html.contains("min=\"0\""));
+        assert!(html.contains("0 keeps going until Stop"));
     }
 
     #[test]

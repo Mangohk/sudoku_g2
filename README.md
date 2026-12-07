@@ -51,13 +51,16 @@ cargo run -- serve --minimal
 | `--clues` | Clue target filled into the Start form. Default `36`. |
 | `--minimal` | Fill the Start form with minimal digging. |
 
-Start runs the same generator and intake as the one-shot command, for at most
-the number in **This run** (default 10, at most 1000). A puzzle is stored only
-when DLX finds one solution, and a canonical duplicate is skipped. Stop is
-noticed between clue removals and still ends the run early. The attempt in
-progress is dropped, so the bank never keeps a partial puzzle. Counts on the
-page are for the current run: attempts, stored, and skipped, plus the number
-of rows in the bank.
+Start runs the same generator and intake as the one-shot command. **This run**
+is how many attempts to make (default 10). There is no maximum. `0` keeps
+generating until Stop. A positive number stops the run after that many
+attempts, counting a puzzle that was stored, skipped as a duplicate, or
+failed. A puzzle is stored only when DLX finds one solution, and a canonical
+duplicate is skipped. Stop is noticed between clue removals and still ends
+the run early, including when This run is 0. The attempt in progress is
+dropped, so the bank never keeps a partial puzzle. Counts on the page are
+for the current run: attempts, stored, and skipped, plus the number of rows
+in the bank.
 
 The one-shot command is unchanged. `generate` is optional when you pass flags:
 
@@ -134,7 +137,7 @@ cargo run -- --count 1 --seed 7 --minimal
 
 | Flag | Meaning |
 | --- | --- |
-| `--count` | How many puzzles to attempt. Default 5. |
+| `--count` | How many puzzles to attempt. Default 5. No maximum. `0` attempts nothing. The web **This run** field is separate: there, `0` keeps going until Stop. |
 | `--database` / `-d` | SQLite path. Default `puzzles.sqlite`. |
 | `--seed` | Deterministic seed. Omit it for a time-based seed. |
 | `--clues` | Stop digging once this many clues remain. Default 36. |
